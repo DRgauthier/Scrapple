@@ -114,6 +114,44 @@
     </main>
   </div>
 
+  <div class="toast-container" aria-live="assertive" aria-atomic="true">
+    <div id="toast-banner" class="toast-banner" role="alert" hidden>
+      <span id="toast-icon" class="toast-icon" aria-hidden="true"></span>
+      <div class="toast-body">
+        <span id="toast-message" class="toast-message"></span>
+        <span id="toast-detail" class="toast-detail" hidden></span>
+      </div>
+      <button
+        id="toast-close-btn"
+        type="button"
+        class="toast-close-btn"
+        aria-label="Dismiss notification"
+      >
+        &times;
+      </button>
+    </div>
+  </div>
+
+  <div
+    id="blank-letter-modal"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="blank-modal-title"
+    hidden
+  >
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="blank-modal-title" class="modal-title">Choose a Letter for Blank Tile</h2>
+        <p class="modal-subtitle">Blank tiles count for 0 points and can represent any letter A–Z.</p>
+      </div>
+      <div id="blank-letter-grid" class="blank-letter-grid" role="group" aria-label="Alphabet letter choices"></div>
+      <div class="modal-footer">
+        <button id="blank-modal-cancel" type="button" class="action-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/app.js" defer></script>
 </body>
 </html>

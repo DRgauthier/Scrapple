@@ -1,3 +1,4 @@
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const crypto = require('crypto');
@@ -9,6 +10,59 @@ const BOARD_SIZE = 15;
 const RACK_SIZE = 7;
 const CENTER_COORD = 7;
 const BINGO_BONUS = 50;
+const DICTIONARY_PATH = path.join(__dirname, 'dictionary.txt');
+const CUSTOM_WORDS_PATH = path.join(__dirname, 'custom-words.txt');
+
+function loadWordFile(filePath, targetSet) {
+  if (!fs.existsSync(filePath)) {
+    return { found: false, loaded: 0 };
+  }
+
+  const content = fs.readFileSync(filePath, 'utf8');
+  const lines = content.split(/\r?\n/);
+  let loaded = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const normalized = trimmed.toUpperCase();
+    if (/^[A-Z]+$/.test(normalized)) {
+      targetSet.add(normalized);
+      loaded += 1;
+    }
+  }
+
+  return { found: true, loaded };
+}
+
+/**
+ * Loads the primary ENABLE1/NWL dictionary and optional custom-words whitelist
+ * into a single unified uppercase Set for O(1) lookup.
+ */
+function loadDictionary(dictPath = DICTIONARY_PATH, customPath = CUSTOM_WORDS_PATH) {
+  const words = new Set();
+  const baseResult = loadWordFile(dictPath, words);
+  const customResult = loadWordFile(customPath, words);
+
+  if (!baseResult.found) {
+    console.warn(`Warning: primary dictionary file not found at ${dictPath}`);
+  }
+
+  return {
+    words,
+    baseCount: baseResult.loaded,
+    customCount: customResult.loaded,
+    totalCount: words.size,
+  };
+}
+
+const dictionaryInfo = loadDictionary();
+const dictionary = dictionaryInfo.words;
+
+function isValidWord(word, wordSet = dictionary) {
+  if (typeof word !== 'string' || word.length < 2) return false;
+  return wordSet.has(word.trim().toUpperCase());
+}
 
 // Authentic 100-tile English Scrabble distribution (98 A-Z + 2 blanks)
 const TILE_DISTRIBUTION = [
@@ -181,7 +235,7 @@ function scoreWord(cells, placedKeySet) {
   for (const { row, col, tile } of cells) {
     const key = `${row},${col}`;
     const isNew = placedKeySet.has(key);
-    let tileScore = tile.points || 0;
+    let tileScore = tile.isBlank ? 0 : tile.points || 0;
 
     if (isNew) {
       const bonus = bonusGrid[row][col];
@@ -197,7 +251,7 @@ function scoreWord(cells, placedKeySet) {
     }
 
     letterSum += tileScore;
-    wordText += tile.isBlank ? '_' : tile.letter;
+    wordText += (tile.letter || '').toUpperCase();
   }
 
   return {
@@ -233,11 +287,22 @@ function traceWord(startRow, startCol, dr, dc, getTileAt) {
   return cells;
 }
 
+function formatPlaySummary(playerName, words, scoreDelta, isBingo = false) {
+  const wordList = Array.isArray(words) && words.length > 0 ? words.join(', ') : '';
+  const ptsLabel = scoreDelta === 1 ? 'pt' : 'pts';
+  const bingoNote = isBingo ? ' (BINGO +50!)' : '';
+  if (!wordList) {
+    return `${playerName} scored ${scoreDelta} ${ptsLabel}!${bingoNote}`;
+  }
+  return `${playerName} played ${wordList} for ${scoreDelta} ${ptsLabel}!${bingoNote}`;
+}
+
 /**
- * Validates tile placement geometry, rack ownership, connectivity, and computes
- * authentic Scrabble word scores (without dictionary validation in Phase 2).
+ * Validates tile placement geometry, rack ownership, connectivity, every formed
+ * primary & cross word against the unified dictionary Set, and computes
+ * authentic Scrabble word scores (including stacked multipliers and +50 Bingo).
  */
-function validateAndScoreMove(board, rack, rawPlacements) {
+function validateAndScoreMove(board, rack, rawPlacements, wordSet = dictionary) {
   if (!Array.isArray(rawPlacements) || rawPlacements.length === 0) {
     return { ok: false, error: 'Place at least one tile on the board before playing.' };
   }
@@ -284,9 +349,29 @@ function validateAndScoreMove(board, rack, rawPlacements) {
       return { ok: false, error: 'Cannot place a tile on an already occupied square.' };
     }
 
+    let resolvedTile = tile;
+    if (tile.isBlank) {
+      const candidate =
+        typeof item.designatedLetter === 'string'
+          ? item.designatedLetter.trim().toUpperCase()
+          : '';
+      if (!/^[A-Z]$/.test(candidate)) {
+        return {
+          ok: false,
+          error: 'Choose a letter (A–Z) for your blank tile before playing.',
+        };
+      }
+      resolvedTile = {
+        ...tile,
+        letter: candidate,
+        points: 0,
+        isBlank: true,
+      };
+    }
+
     usedTileIds.add(tileId);
-    placedByCoord.set(coordKey, tile);
-    placements.push({ tile, row, col });
+    placedByCoord.set(coordKey, resolvedTile);
+    placements.push({ tile: resolvedTile, row, col });
   }
 
   const allSameRow = placements.every((p) => p.row === placements[0].row);
@@ -381,12 +466,17 @@ function validateAndScoreMove(board, rack, rawPlacements) {
     }
   }
 
-  // Trace all newly formed words (main + cross words) and compute score
+  // Sort placements in reading order along the played axis for predictable word ordering
+  const orderedPlacements = [...placements].sort((a, b) =>
+    allSameRow ? a.col - b.col : a.row - b.row
+  );
+
+  // Extract all newly formed words (primary + perpendicular cross-words) and score them
   const placedKeySet = new Set(placedByCoord.keys());
   const scoredWords = [];
 
-  if (placements.length === 1) {
-    const { row, col } = placements[0];
+  if (orderedPlacements.length === 1) {
+    const { row, col } = orderedPlacements[0];
     const horiz = traceWord(row, col, 0, 1, getTileAt);
     const vert = traceWord(row, col, 1, 0, getTileAt);
 
@@ -404,8 +494,8 @@ function validateAndScoreMove(board, rack, rawPlacements) {
     const crossDc = isHorizontal ? 0 : 1;
 
     const mainWord = traceWord(
-      placements[0].row,
-      placements[0].col,
+      orderedPlacements[0].row,
+      orderedPlacements[0].col,
       mainDr,
       mainDc,
       getTileAt
@@ -414,7 +504,7 @@ function validateAndScoreMove(board, rack, rawPlacements) {
       scoredWords.push(scoreWord(mainWord, placedKeySet));
     }
 
-    for (const p of placements) {
+    for (const p of orderedPlacements) {
       const crossWord = traceWord(p.row, p.col, crossDr, crossDc, getTileAt);
       if (crossWord.length >= 2) {
         scoredWords.push(scoreWord(crossWord, placedKeySet));
@@ -422,15 +512,49 @@ function validateAndScoreMove(board, rack, rawPlacements) {
     }
   }
 
-  let totalScore = scoredWords.reduce((sum, entry) => sum + entry.score, 0);
-  if (placements.length === RACK_SIZE) {
-    totalScore += BINGO_BONUS;
+  if (scoredWords.length === 0) {
+    return {
+      ok: false,
+      error: 'Move must form at least one word of 2 or more letters.',
+    };
   }
+
+  // Validate EVERY formed word against the unified dictionary Set
+  const invalidWords = [];
+  const seenInvalid = new Set();
+  for (const entry of scoredWords) {
+    if (!isValidWord(entry.word, wordSet)) {
+      if (!seenInvalid.has(entry.word)) {
+        seenInvalid.add(entry.word);
+        invalidWords.push(entry.word);
+      }
+    }
+  }
+
+  if (invalidWords.length > 0) {
+    const error =
+      invalidWords.length === 1
+        ? `'${invalidWords[0]}' is not a valid word!`
+        : `${invalidWords.map((w) => `'${w}'`).join(', ')} are not valid words!`;
+    return {
+      ok: false,
+      error,
+      invalidWords,
+    };
+  }
+
+  const isBingo = orderedPlacements.length === RACK_SIZE;
+  const bingoBonus = isBingo ? BINGO_BONUS : 0;
+  const totalScore =
+    scoredWords.reduce((sum, entry) => sum + entry.score, 0) + bingoBonus;
 
   return {
     ok: true,
-    placements,
+    placements: orderedPlacements,
     words: scoredWords.map((w) => w.word),
+    wordDetails: scoredWords,
+    isBingo,
+    bingoBonus,
     scoreDelta: totalScore,
   };
 }
@@ -610,7 +734,11 @@ function handleSubmitMove(ws, message) {
   const result = validateAndScoreMove(room.board, player.rack, message.placements);
 
   if (!result.ok) {
-    sendJson(ws, { type: 'move_error', message: result.error });
+    sendJson(ws, {
+      type: 'move_error',
+      message: result.error,
+      invalidWords: result.invalidWords || [],
+    });
     return;
   }
 
@@ -619,7 +747,7 @@ function handleSubmitMove(ws, message) {
     room.board[row][col] = {
       id: tile.id,
       letter: tile.letter,
-      points: tile.points,
+      points: tile.isBlank ? 0 : tile.points,
       isBlank: tile.isBlank,
       placedBySeat: player.seat,
     };
@@ -639,7 +767,12 @@ function handleSubmitMove(ws, message) {
     seat: player.seat,
     playerName: player.name,
     scoreDelta: result.scoreDelta,
+    newTotalScore: player.score,
     words: result.words,
+    wordDetails: result.wordDetails,
+    isBingo: result.isBingo,
+    bingoBonus: result.bingoBonus,
+    summary: formatPlaySummary(player.name, result.words, result.scoreDelta, result.isBingo),
     coords: result.placements.map(({ row, col }) => ({ row, col })),
   };
   room.turnIndex = 1 - room.turnIndex;
@@ -674,6 +807,10 @@ function handlePassTurn(ws) {
     playerName: player.name,
     scoreDelta: 0,
     words: [],
+    wordDetails: [],
+    isBingo: false,
+    bingoBonus: 0,
+    summary: `${player.name} passed their turn.`,
     coords: [],
   };
   room.turnIndex = 1 - room.turnIndex;
@@ -717,14 +854,27 @@ wss.on('connection', (ws, req) => {
 
 if (require.main === module) {
   server.listen(PORT, () => {
+    console.log(
+      `Loaded dictionary: ${dictionaryInfo.baseCount.toLocaleString()} base words + ${dictionaryInfo.customCount.toLocaleString()} custom words (${dictionaryInfo.totalCount.toLocaleString()} unique words)`
+    );
     console.log(`Scrapple server listening at http://localhost:${PORT}`);
   });
 }
 
 module.exports = {
   TILE_DISTRIBUTION,
+  BONUS_COORDS,
+  bonusGrid,
+  loadDictionary,
+  dictionary,
+  dictionaryInfo,
+  isValidWord,
+  scoreWord,
+  traceWord,
+  formatPlaySummary,
   createEmptyBoard,
   createTileBag,
   drawTiles,
   validateAndScoreMove,
+  server,
 };

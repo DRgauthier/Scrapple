@@ -77,6 +77,16 @@
   const passBtn = document.getElementById('pass-btn');
   const playWordBtn = document.getElementById('play-word-btn');
 
+  const toastBannerEl = document.getElementById('toast-banner');
+  const toastIconEl = document.getElementById('toast-icon');
+  const toastMessageEl = document.getElementById('toast-message');
+  const toastDetailEl = document.getElementById('toast-detail');
+  const toastCloseBtn = document.getElementById('toast-close-btn');
+
+  const blankModalEl = document.getElementById('blank-letter-modal');
+  const blankLetterGridEl = document.getElementById('blank-letter-grid');
+  const blankModalCancelBtn = document.getElementById('blank-modal-cancel');
+
   // Client Game State (synced with server)
   const state = {
     roomId: null,
@@ -94,15 +104,18 @@
     lastMove: null,
     committedBoard: Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null)),
     rack: [], // Remaining unplaced tiles in player's hand
-    stagedTiles: [], // Array of { tile, row, col } placed during the current turn
+    stagedTiles: [], // Array of { tile, row, col, designatedLetter? } placed during current turn
     selected: null, // { source: 'rack' | 'board', tileId, row?, col? }
     dragPayload: null,
     submitting: false,
     feedback: null, // { kind: 'error' | 'success', text: string }
+    pendingBlankTileId: null,
   };
 
   let socket = null;
   let reconnectTimer = null;
+  let toastHideTimer = null;
+  let toastRemoveTimer = null;
 
   function isMyTurn() {
     return (
@@ -122,6 +135,109 @@
     state.feedback = { kind, text };
   }
 
+  function hideToast() {
+    if (toastHideTimer) {
+      clearTimeout(toastHideTimer);
+      toastHideTimer = null;
+    }
+    if (toastRemoveTimer) {
+      clearTimeout(toastRemoveTimer);
+      toastRemoveTimer = null;
+    }
+    if (!toastBannerEl) return;
+    toastBannerEl.classList.remove('is-visible');
+    toastRemoveTimer = setTimeout(() => {
+      toastBannerEl.hidden = true;
+    }, 220);
+  }
+
+  function showToast(kind, message, detail = '', durationMs = 5000) {
+    if (!toastBannerEl) return;
+
+    if (toastHideTimer) {
+      clearTimeout(toastHideTimer);
+      toastHideTimer = null;
+    }
+    if (toastRemoveTimer) {
+      clearTimeout(toastRemoveTimer);
+      toastRemoveTimer = null;
+    }
+
+    const variant = kind === 'error' ? 'error' : kind === 'info' ? 'info' : 'success';
+    toastBannerEl.className = `toast-banner toast-${variant}`;
+    toastIconEl.textContent = variant === 'error' ? '!' : variant === 'info' ? 'i' : '✓';
+    toastMessageEl.textContent = message;
+
+    if (detail) {
+      toastDetailEl.textContent = detail;
+      toastDetailEl.hidden = false;
+    } else {
+      toastDetailEl.textContent = '';
+      toastDetailEl.hidden = true;
+    }
+
+    toastBannerEl.hidden = false;
+    // Trigger reflow so repeat error shakes / fade-ins re-animate cleanly
+    void toastBannerEl.offsetWidth;
+    toastBannerEl.classList.add('is-visible');
+
+    if (durationMs > 0) {
+      toastHideTimer = setTimeout(() => {
+        hideToast();
+      }, durationMs);
+    }
+  }
+
+  function closeBlankModal(cancelPlacement = false) {
+    const pendingId = state.pendingBlankTileId;
+    state.pendingBlankTileId = null;
+    if (blankModalEl) {
+      blankModalEl.hidden = true;
+    }
+
+    if (cancelPlacement && pendingId) {
+      const idx = state.stagedTiles.findIndex((entry) => entry.tile.id === pendingId);
+      if (idx !== -1) {
+        const [entry] = state.stagedTiles.splice(idx, 1);
+        state.rack.push(entry.tile);
+      }
+      renderAll();
+    }
+  }
+
+  function openBlankModal(tileId) {
+    if (!blankModalEl) return;
+    state.pendingBlankTileId = tileId;
+    blankModalEl.hidden = false;
+  }
+
+  function chooseBlankLetter(letter) {
+    const pendingId = state.pendingBlankTileId;
+    if (!pendingId) return;
+    const entry = state.stagedTiles.find((item) => item.tile.id === pendingId);
+    if (entry) {
+      entry.designatedLetter = letter.toUpperCase();
+    }
+    closeBlankModal(false);
+    renderAll();
+  }
+
+  function initBlankLetterGrid() {
+    if (!blankLetterGridEl) return;
+    const fragment = document.createDocumentFragment();
+    for (let code = 65; code <= 90; code += 1) {
+      const letter = String.fromCharCode(code);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'blank-letter-choice';
+      btn.textContent = letter;
+      btn.setAttribute('aria-label', `Assign blank tile as ${letter}`);
+      btn.addEventListener('click', () => chooseBlankLetter(letter));
+      fragment.appendChild(btn);
+    }
+    blankLetterGridEl.appendChild(fragment);
+  }
+
   function setConnectionStatus(dotState, text) {
     statusDotEl.className = `status-dot ${dotState}`;
     turnStatusEl.textContent = text;
@@ -136,9 +252,11 @@
     }
   }
 
-  function formatTileLabel(tile) {
+  function formatTileLabel(tile, designatedLetter = null) {
     if (tile.isBlank || tile.letter === ' ') {
-      return 'Blank tile';
+      const assigned =
+        designatedLetter || (tile.letter && tile.letter !== ' ' ? tile.letter : null);
+      return assigned ? `Blank tile as "${assigned}"` : 'Blank tile';
     }
     return `Tile "${tile.letter}"`;
   }
@@ -150,13 +268,34 @@
   function getBoardTileAt(row, col) {
     const locked = state.committedBoard[row][col];
     if (locked) {
-      return { tile: locked, locked: true };
+      return { tile: locked, locked: true, designatedLetter: null };
     }
     const stagedIdx = getStagedIndexAt(row, col);
     if (stagedIdx !== -1) {
-      return { tile: state.stagedTiles[stagedIdx].tile, locked: false };
+      const staged = state.stagedTiles[stagedIdx];
+      return {
+        tile: staged.tile,
+        locked: false,
+        designatedLetter: staged.designatedLetter || null,
+      };
     }
     return null;
+  }
+
+  function returnStagedTilesToRack() {
+    closeBlankModal(false);
+    while (state.stagedTiles.length > 0) {
+      const entry = state.stagedTiles.pop();
+      state.rack.push(entry.tile);
+    }
+    state.selected = null;
+  }
+
+  function pulseScoreElement(el) {
+    if (!el) return;
+    el.classList.remove('is-bumping');
+    void el.offsetWidth;
+    el.classList.add('is-bumping');
   }
 
   function syncRackFromServer(serverRack, moveCountChanged) {
@@ -164,6 +303,7 @@
 
     // Clear staged placements whenever a move/pass occurred or it's not our turn
     if (moveCountChanged || state.turnIndex !== state.seat - 1 || state.status !== 'playing') {
+      closeBlankModal(false);
       state.stagedTiles = [];
       state.selected = null;
     }
@@ -198,6 +338,8 @@
 
   function applyRoomState(msg) {
     const previousMoveCount = state.moveCount;
+    const prevP1Score = state.players[0] ? state.players[0].score || 0 : 0;
+    const prevP2Score = state.players[1] ? state.players[1].score || 0 : 0;
     const moveCountChanged = typeof msg.moveCount === 'number' && msg.moveCount !== previousMoveCount;
 
     state.roomId = msg.roomId;
@@ -227,17 +369,32 @@
 
     if (moveCountChanged && state.lastMove) {
       if (state.lastMove.type === 'play') {
-        const actor =
-          state.lastMove.seat === state.seat ? 'You' : state.lastMove.playerName;
-        const wordSummary =
+        const ptsLabel = state.lastMove.scoreDelta === 1 ? 'pt' : 'pts';
+        const fallbackWords =
           Array.isArray(state.lastMove.words) && state.lastMove.words.length > 0
-            ? ` "${state.lastMove.words.join(', ')}"`
-            : '';
-        setFeedback('success', `${actor} played${wordSummary} (+${state.lastMove.scoreDelta} pts)`);
+            ? state.lastMove.words.join(', ')
+            : 'a word';
+        const summary =
+          state.lastMove.summary ||
+          `${state.lastMove.playerName} played ${fallbackWords} for ${state.lastMove.scoreDelta} ${ptsLabel}!`;
+
+        const detailParts = [];
+        if (Array.isArray(state.lastMove.wordDetails) && state.lastMove.wordDetails.length > 1) {
+          detailParts.push(
+            state.lastMove.wordDetails.map((d) => `${d.word} (${d.score})`).join(' + ')
+          );
+        }
+        if (state.lastMove.isBingo) {
+          detailParts.push('All 7 tiles used: +50 Bingo bonus!');
+        }
+
+        setFeedback('success', summary);
+        showToast('success', summary, detailParts.join(' · '), 5500);
       } else if (state.lastMove.type === 'pass') {
-        const actor =
-          state.lastMove.seat === state.seat ? 'You' : state.lastMove.playerName;
-        setFeedback('success', `${actor} passed the turn.`);
+        const summary =
+          state.lastMove.summary || `${state.lastMove.playerName} passed their turn.`;
+        setFeedback('success', summary);
+        showToast('info', summary, '', 4000);
       }
     } else if (state.feedback && state.feedback.kind === 'error') {
       // Clear stale error once room transitions state
@@ -246,6 +403,17 @@
 
     updateBannerStatus();
     renderAll();
+
+    if (moveCountChanged) {
+      const nextP1Score = state.players[0] ? state.players[0].score || 0 : 0;
+      const nextP2Score = state.players[1] ? state.players[1].score || 0 : 0;
+      if (nextP1Score > prevP1Score) {
+        pulseScoreElement(player1ScoreEl);
+      }
+      if (nextP2Score > prevP2Score) {
+        pulseScoreElement(player2ScoreEl);
+      }
+    }
   }
 
   function updateBannerStatus() {
@@ -319,12 +487,25 @@
         applyRoomState(msg);
       } else if (msg.type === 'move_error') {
         state.submitting = false;
-        setFeedback('error', msg.message || 'Invalid move.');
+        const hadStaged = state.stagedTiles.length > 0;
+        if (hadStaged) {
+          returnStagedTilesToRack();
+        }
+        const errMessage = msg.message || 'Invalid move.';
+        setFeedback('error', errMessage);
+        showToast(
+          'error',
+          errMessage,
+          hadStaged ? 'Your tiles have been kept on your rack.' : '',
+          5500
+        );
         renderAll();
       } else if (msg.type === 'room_full') {
         state.status = 'full';
         state.submitting = false;
-        setFeedback('error', msg.message || 'This room already has 2 players.');
+        const fullMessage = msg.message || 'This room already has 2 players.';
+        setFeedback('error', fullMessage);
+        showToast('error', fullMessage, '', 6000);
         updateBannerStatus();
         renderAll();
       }
@@ -359,10 +540,16 @@
     if (rackIdx === -1) return false;
 
     const [tile] = state.rack.splice(rackIdx, 1);
-    state.stagedTiles.push({ tile, row, col });
+    const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
+    state.stagedTiles.push({ tile, row, col, designatedLetter: null });
     state.selected = null;
     clearFeedback();
     renderAll();
+
+    if (isBlank) {
+      openBlankModal(tile.id);
+    }
+
     return true;
   }
 
@@ -379,7 +566,12 @@
     if (stagedIdx === -1) return false;
 
     const [entry] = state.stagedTiles.splice(stagedIdx, 1);
-    state.stagedTiles.push({ tile: entry.tile, row: toRow, col: toCol });
+    state.stagedTiles.push({
+      tile: entry.tile,
+      row: toRow,
+      col: toCol,
+      designatedLetter: entry.designatedLetter || null,
+    });
     state.selected = null;
     clearFeedback();
     renderAll();
@@ -436,12 +628,7 @@
   function recallAllTiles() {
     if (!isMyTurn() || state.stagedTiles.length === 0) return;
 
-    while (state.stagedTiles.length > 0) {
-      const entry = state.stagedTiles.pop();
-      state.rack.push(entry.tile);
-    }
-
-    state.selected = null;
+    returnStagedTilesToRack();
     clearFeedback();
     renderAll();
   }
@@ -460,12 +647,25 @@
   function submitPlayWord() {
     if (!isMyTurn()) return;
     if (state.stagedTiles.length === 0) {
-      setFeedback('error', 'Place tiles on the board before playing a word.');
+      const msg = 'Place tiles on the board before playing a word.';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
       updateControls();
       return;
     }
+
+    const unassignedBlank = state.stagedTiles.find(
+      (entry) => (entry.tile.isBlank || entry.tile.letter === ' ') && !entry.designatedLetter
+    );
+    if (unassignedBlank) {
+      openBlankModal(unassignedBlank.tile.id);
+      return;
+    }
+
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      setFeedback('error', 'Not connected to the server.');
+      const msg = 'Not connected to the server.';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
       updateControls();
       return;
     }
@@ -478,10 +678,11 @@
     socket.send(
       JSON.stringify({
         type: 'submit_move',
-        placements: state.stagedTiles.map(({ tile, row, col }) => ({
+        placements: state.stagedTiles.map(({ tile, row, col, designatedLetter }) => ({
           tileId: tile.id,
           row,
           col,
+          ...(designatedLetter ? { designatedLetter } : {}),
         })),
       })
     );
@@ -496,10 +697,7 @@
     }
 
     // Recall any unsubmitted staged tiles back to the rack before passing
-    while (state.stagedTiles.length > 0) {
-      const entry = state.stagedTiles.pop();
-      state.rack.push(entry.tile);
-    }
+    returnStagedTilesToRack();
 
     state.submitting = true;
     state.selected = null;
@@ -533,9 +731,18 @@
     return state.lastMove.coords.some((c) => c.row === row && c.col === col);
   }
 
-  function createTileElement(tile, source, coords = null, locked = false) {
+  function createTileElement(
+    tile,
+    source,
+    coords = null,
+    locked = false,
+    designatedLetter = null
+  ) {
     const canInteract = !locked && isMyTurn();
     const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
+    const displayLetter = isBlank
+      ? designatedLetter || (tile.letter && tile.letter !== ' ' ? tile.letter : '')
+      : tile.letter;
 
     const el = document.createElement('div');
     el.className = 'tile';
@@ -546,11 +753,14 @@
     el.setAttribute('role', locked ? 'img' : 'button');
     el.setAttribute(
       'aria-label',
-      `${formatTileLabel(tile)}, ${tile.points} points${locked ? ', locked on board' : ''}`
+      `${formatTileLabel(tile, designatedLetter)}, ${isBlank ? 0 : tile.points} points${locked ? ', locked on board' : ''}`
     );
 
     if (isBlank) {
       el.classList.add('is-blank');
+      if (displayLetter) {
+        el.classList.add('has-designated-letter');
+      }
     }
 
     if (source === 'board') {
@@ -570,11 +780,11 @@
 
     const letterSpan = document.createElement('span');
     letterSpan.className = 'tile-letter';
-    letterSpan.textContent = isBlank ? '' : tile.letter;
+    letterSpan.textContent = displayLetter;
 
     const pointsSpan = document.createElement('span');
     pointsSpan.className = 'tile-points';
-    pointsSpan.textContent = isBlank ? '' : String(tile.points);
+    pointsSpan.textContent = isBlank ? (displayLetter ? '0' : '') : String(tile.points);
 
     el.appendChild(letterSpan);
     el.appendChild(pointsSpan);
@@ -727,13 +937,21 @@
         const bonusAria = bonus ? `, ${BONUS_META[bonus].aria}` : '';
 
         if (entry) {
-          const tileLabel = entry.tile.isBlank ? 'blank' : entry.tile.letter;
+          const tileLabel = entry.tile.isBlank
+            ? entry.designatedLetter || (entry.tile.letter !== ' ' ? entry.tile.letter : 'blank')
+            : entry.tile.letter;
           cell.setAttribute(
             'aria-label',
             `${coordLabel}${bonusAria}, tile ${tileLabel}${entry.locked ? ' (locked)' : ''}`
           );
           cell.appendChild(
-            createTileElement(entry.tile, 'board', { row: r, col: c }, entry.locked)
+            createTileElement(
+              entry.tile,
+              'board',
+              { row: r, col: c },
+              entry.locked,
+              entry.designatedLetter
+            )
           );
         } else {
           cell.classList.add('is-empty');
@@ -946,6 +1164,22 @@
   passBtn.addEventListener('click', submitPassTurn);
   playWordBtn.addEventListener('click', submitPlayWord);
 
+  if (toastCloseBtn) {
+    toastCloseBtn.addEventListener('click', hideToast);
+  }
+
+  if (blankModalCancelBtn) {
+    blankModalCancelBtn.addEventListener('click', () => closeBlankModal(true));
+  }
+
+  if (blankModalEl) {
+    blankModalEl.addEventListener('click', (event) => {
+      if (event.target === blankModalEl) {
+        closeBlankModal(true);
+      }
+    });
+  }
+
   copyRoomBtn.addEventListener('click', async () => {
     const inviteUrl = window.location.href;
     try {
@@ -966,6 +1200,17 @@
   });
 
   document.addEventListener('keydown', (event) => {
+    if (state.pendingBlankTileId) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeBlankModal(true);
+      } else if (/^[a-zA-Z]$/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        chooseBlankLetter(event.key.toUpperCase());
+      }
+      return;
+    }
+
     if (event.key === 'Escape' && state.selected) {
       state.selected = null;
       renderAll();
@@ -978,6 +1223,7 @@
   });
 
   // Initialize UI & WebSocket
+  initBlankLetterGrid();
   renderAll();
   connectWebSocket();
 })();

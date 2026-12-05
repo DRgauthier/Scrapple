@@ -1,0 +1,8 @@
+# Custom whitelisted words for Scrapple (one word per line, case-insensitive).
+# Lines starting with '#' and blank lines are ignored.
+# Add house rules, slang, proper nouns, or modern words below:
+EMOJI
+MEME
+PODCAST
+SELFIE
+YEET
