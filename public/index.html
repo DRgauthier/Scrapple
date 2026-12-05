@@ -40,18 +40,46 @@
       </div>
     </header>
 
+    <section class="scoreboard-bar" aria-label="Player scores and tile bag">
+      <div id="player-1-card" class="player-card" data-seat="1">
+        <div class="player-meta">
+          <span id="player-1-name" class="player-name">Player 1</span>
+          <span id="player-1-turn-badge" class="turn-badge" hidden>Turn</span>
+        </div>
+        <span id="player-1-score" class="player-score" aria-label="Player 1 score">0</span>
+      </div>
+
+      <div class="bag-indicator" aria-live="polite">
+        <svg class="bag-icon" viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M6.5 4.2L5 2.5h10l-1.5 1.7C15.9 5.5 17 8.1 17 11.2 17 15.2 14.2 17.5 10 17.5S3 15.2 3 11.2c0-3.1 1.1-5.7 3.5-7zm1.2 1.1C5.9 6.3 5 8.4 5 11.1c0 2.8 1.9 4.4 5 4.4s5-1.6 5-4.4c0-2.7-.9-4.8-2.7-5.8H7.7z" />
+        </svg>
+        <span id="bag-count" class="bag-count-text">Bag: 100 tiles left</span>
+      </div>
+
+      <div id="player-2-card" class="player-card player-card-right" data-seat="2">
+        <span id="player-2-score" class="player-score" aria-label="Player 2 score">0</span>
+        <div class="player-meta player-meta-right">
+          <span id="player-2-name" class="player-name">Player 2</span>
+          <span id="player-2-turn-badge" class="turn-badge" hidden>Turn</span>
+        </div>
+      </div>
+    </section>
+
     <main class="game-stage">
       <section class="board-frame" aria-label="15 by 15 Scrabble board">
         <div id="scrabble-board" class="scrabble-board" role="grid" aria-label="Scrabble board"></div>
       </section>
 
       <section class="rack-area" aria-label="Player tile rack and controls">
-        <div class="rack-header">
-          <p id="interaction-hint" class="interaction-hint">
-            Click a tile or drag it onto any open square
+        <div class="rack-feedback-row">
+          <p id="interaction-hint" class="interaction-hint" role="status" aria-live="polite">
+            Connecting to game room…
           </p>
-          <div class="rack-actions">
-            <button id="shuffle-btn" type="button" class="action-btn">
+        </div>
+
+        <div class="rack-controls-bar" role="toolbar" aria-label="Rack and turn controls">
+          <div class="rack-actions rack-actions-helpers">
+            <button id="shuffle-btn" type="button" class="action-btn" disabled>
               Shuffle
             </button>
             <button id="undo-btn" type="button" class="action-btn" disabled>
@@ -61,14 +89,24 @@
               Recall All
             </button>
           </div>
+
+          <div class="rack-actions rack-actions-turn">
+            <button id="pass-btn" type="button" class="action-btn action-btn-pass" disabled>
+              Pass
+            </button>
+            <button id="play-word-btn" type="button" class="action-btn action-btn-play" disabled>
+              Play Word
+            </button>
+          </div>
         </div>
 
-        <div class="wooden-rack-wrapper">
+        <div id="wooden-rack-wrapper" class="wooden-rack-wrapper is-disabled">
           <div
             id="tile-rack"
             class="tile-rack"
             role="list"
             aria-label="Your 7-tile rack"
+            aria-disabled="true"
           ></div>
           <div class="wooden-rack-ledge" aria-hidden="true"></div>
         </div>

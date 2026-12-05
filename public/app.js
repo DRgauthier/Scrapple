@@ -1,12 +1,5 @@
 (() => {
   const BOARD_SIZE = 15;
-  const SAMPLE_HAND = ['S', 'C', 'R', 'A', 'B', 'B', 'L'];
-
-  const LETTER_POINTS = {
-    A: 1, B: 3, C: 3, D: 2, E: 1, F: 4, G: 2, H: 4, I: 1,
-    J: 8, K: 5, L: 1, M: 3, N: 1, O: 1, P: 3, Q: 10, R: 1,
-    S: 1, T: 1, U: 1, V: 4, W: 4, X: 8, Y: 4, Z: 10, ' ': 0,
-  };
 
   // Authentic 15x15 Scrabble bonus square coordinates (0-indexed [row, col])
   const BONUS_COORDS = {
@@ -59,34 +52,75 @@
   // DOM References
   const boardEl = document.getElementById('scrabble-board');
   const rackEl = document.getElementById('tile-rack');
+  const rackWrapperEl = document.getElementById('wooden-rack-wrapper');
   const statusDotEl = document.getElementById('connection-dot');
   const turnStatusEl = document.getElementById('turn-status');
   const roomIdEl = document.getElementById('room-id');
   const copyRoomBtn = document.getElementById('copy-room-btn');
   const interactionHintEl = document.getElementById('interaction-hint');
+
+  const player1CardEl = document.getElementById('player-1-card');
+  const player1NameEl = document.getElementById('player-1-name');
+  const player1ScoreEl = document.getElementById('player-1-score');
+  const player1TurnBadgeEl = document.getElementById('player-1-turn-badge');
+
+  const player2CardEl = document.getElementById('player-2-card');
+  const player2NameEl = document.getElementById('player-2-name');
+  const player2ScoreEl = document.getElementById('player-2-score');
+  const player2TurnBadgeEl = document.getElementById('player-2-turn-badge');
+
+  const bagCountEl = document.getElementById('bag-count');
+
   const shuffleBtn = document.getElementById('shuffle-btn');
   const undoBtn = document.getElementById('undo-btn');
   const recallBtn = document.getElementById('recall-btn');
+  const passBtn = document.getElementById('pass-btn');
+  const playWordBtn = document.getElementById('play-word-btn');
 
-  // Local Game State (Phase 1)
+  // Client Game State (synced with server)
   const state = {
     roomId: null,
     playerId: null,
     seat: null,
-    rack: SAMPLE_HAND.map((letter, index) => ({
-      id: `tile-${index}`,
-      letter,
-      points: LETTER_POINTS[letter] ?? 0,
-    })),
-    board: Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null)),
-    placementHistory: [], // Array of { tileId, row, col }
+    status: 'connecting', // 'connecting' | 'waiting' | 'playing' | 'offline' | 'full'
+    started: false,
+    turnIndex: 0,
+    bagCount: 100,
+    moveCount: 0,
+    players: [
+      { id: null, name: 'Player 1', seat: 1, score: 0, tileCount: 0, connected: false },
+      { id: null, name: 'Player 2', seat: 2, score: 0, tileCount: 0, connected: false },
+    ],
+    lastMove: null,
+    committedBoard: Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null)),
+    rack: [], // Remaining unplaced tiles in player's hand
+    stagedTiles: [], // Array of { tile, row, col } placed during the current turn
     selected: null, // { source: 'rack' | 'board', tileId, row?, col? }
     dragPayload: null,
+    submitting: false,
+    feedback: null, // { kind: 'error' | 'success', text: string }
   };
 
-  // --- WebSocket Connection ---
   let socket = null;
   let reconnectTimer = null;
+
+  function isMyTurn() {
+    return (
+      state.status === 'playing' &&
+      state.started &&
+      state.seat !== null &&
+      state.turnIndex === state.seat - 1 &&
+      !state.submitting
+    );
+  }
+
+  function clearFeedback() {
+    state.feedback = null;
+  }
+
+  function setFeedback(kind, text) {
+    state.feedback = { kind, text };
+  }
 
   function setConnectionStatus(dotState, text) {
     statusDotEl.className = `status-dot ${dotState}`;
@@ -102,6 +136,150 @@
     }
   }
 
+  function formatTileLabel(tile) {
+    if (tile.isBlank || tile.letter === ' ') {
+      return 'Blank tile';
+    }
+    return `Tile "${tile.letter}"`;
+  }
+
+  function getStagedIndexAt(row, col) {
+    return state.stagedTiles.findIndex((entry) => entry.row === row && entry.col === col);
+  }
+
+  function getBoardTileAt(row, col) {
+    const locked = state.committedBoard[row][col];
+    if (locked) {
+      return { tile: locked, locked: true };
+    }
+    const stagedIdx = getStagedIndexAt(row, col);
+    if (stagedIdx !== -1) {
+      return { tile: state.stagedTiles[stagedIdx].tile, locked: false };
+    }
+    return null;
+  }
+
+  function syncRackFromServer(serverRack, moveCountChanged) {
+    const incoming = Array.isArray(serverRack) ? serverRack : [];
+
+    // Clear staged placements whenever a move/pass occurred or it's not our turn
+    if (moveCountChanged || state.turnIndex !== state.seat - 1 || state.status !== 'playing') {
+      state.stagedTiles = [];
+      state.selected = null;
+    }
+
+    const incomingById = new Map(incoming.map((t) => [t.id, t]));
+
+    // Keep only staged tiles that still belong to the server rack and sit on open squares
+    state.stagedTiles = state.stagedTiles.filter(
+      (entry) =>
+        incomingById.has(entry.tile.id) && state.committedBoard[entry.row][entry.col] === null
+    );
+    const stagedIds = new Set(state.stagedTiles.map((entry) => entry.tile.id));
+
+    // Preserve local rack ordering for existing tiles, then append newly drawn tiles
+    const preserved = [];
+    const seen = new Set();
+    for (const oldTile of state.rack) {
+      if (incomingById.has(oldTile.id) && !stagedIds.has(oldTile.id) && !seen.has(oldTile.id)) {
+        preserved.push(incomingById.get(oldTile.id));
+        seen.add(oldTile.id);
+      }
+    }
+    for (const tile of incoming) {
+      if (!stagedIds.has(tile.id) && !seen.has(tile.id)) {
+        preserved.push(tile);
+        seen.add(tile.id);
+      }
+    }
+
+    state.rack = preserved;
+  }
+
+  function applyRoomState(msg) {
+    const previousMoveCount = state.moveCount;
+    const moveCountChanged = typeof msg.moveCount === 'number' && msg.moveCount !== previousMoveCount;
+
+    state.roomId = msg.roomId;
+    state.status = msg.status;
+    state.started = Boolean(msg.started);
+    state.turnIndex = msg.turnIndex;
+    state.bagCount = typeof msg.bagCount === 'number' ? msg.bagCount : 100;
+    state.moveCount = typeof msg.moveCount === 'number' ? msg.moveCount : 0;
+    state.players = Array.isArray(msg.players) ? msg.players : state.players;
+    state.lastMove = msg.lastMove || null;
+    state.committedBoard = Array.isArray(msg.board)
+      ? msg.board
+      : Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null));
+    state.submitting = false;
+
+    if (typeof msg.yourSeat === 'number') {
+      state.seat = msg.yourSeat;
+    }
+    if (msg.yourPlayerId) {
+      state.playerId = msg.yourPlayerId;
+    }
+
+    roomIdEl.textContent = msg.roomId;
+    syncRoomUrl(msg.roomId);
+
+    syncRackFromServer(msg.yourRack, moveCountChanged);
+
+    if (moveCountChanged && state.lastMove) {
+      if (state.lastMove.type === 'play') {
+        const actor =
+          state.lastMove.seat === state.seat ? 'You' : state.lastMove.playerName;
+        const wordSummary =
+          Array.isArray(state.lastMove.words) && state.lastMove.words.length > 0
+            ? ` "${state.lastMove.words.join(', ')}"`
+            : '';
+        setFeedback('success', `${actor} played${wordSummary} (+${state.lastMove.scoreDelta} pts)`);
+      } else if (state.lastMove.type === 'pass') {
+        const actor =
+          state.lastMove.seat === state.seat ? 'You' : state.lastMove.playerName;
+        setFeedback('success', `${actor} passed the turn.`);
+      }
+    } else if (state.feedback && state.feedback.kind === 'error') {
+      // Clear stale error once room transitions state
+      clearFeedback();
+    }
+
+    updateBannerStatus();
+    renderAll();
+  }
+
+  function updateBannerStatus() {
+    if (state.status === 'offline') {
+      setConnectionStatus('offline', 'Disconnected · Reconnecting…');
+      return;
+    }
+    if (state.status === 'full') {
+      setConnectionStatus('offline', 'Room is full (2 players max)');
+      return;
+    }
+    if (state.status === 'connecting') {
+      setConnectionStatus('connecting', 'Connecting to server…');
+      return;
+    }
+    if (!state.started) {
+      setConnectionStatus('waiting', 'Waiting for opponent to join…');
+      return;
+    }
+    if (state.status !== 'playing') {
+      setConnectionStatus('waiting', 'Opponent disconnected · Waiting…');
+      return;
+    }
+
+    if (state.seat !== null && state.turnIndex === state.seat - 1) {
+      setConnectionStatus('ready', 'Your turn · Play a word or pass');
+    } else {
+      const activePlayer = state.players[state.turnIndex];
+      const activeName = activePlayer ? activePlayer.name : 'Opponent';
+      setConnectionStatus('waiting', `${activeName}'s turn · Waiting…`);
+    }
+  }
+
+  // --- WebSocket Connection ---
   function connectWebSocket() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -114,7 +292,8 @@
     const wsPath = requestedRoom ? `/?room=${encodeURIComponent(requestedRoom)}` : '/';
     const wsUrl = `${protocol}//${window.location.host}${wsPath}`;
 
-    setConnectionStatus('connecting', 'Connecting to server…');
+    state.status = 'connecting';
+    updateBannerStatus();
 
     socket = new WebSocket(wsUrl);
 
@@ -137,90 +316,101 @@
         roomIdEl.textContent = msg.roomId;
         syncRoomUrl(msg.roomId);
       } else if (msg.type === 'room_state') {
-        state.roomId = msg.roomId;
-        roomIdEl.textContent = msg.roomId;
-        syncRoomUrl(msg.roomId);
-
-        if (msg.playerCount < 2) {
-          setConnectionStatus('waiting', 'Waiting for opponent');
-        } else {
-          setConnectionStatus('ready', `${msg.playerCount} players in room · Your turn`);
-        }
+        applyRoomState(msg);
+      } else if (msg.type === 'move_error') {
+        state.submitting = false;
+        setFeedback('error', msg.message || 'Invalid move.');
+        renderAll();
+      } else if (msg.type === 'room_full') {
+        state.status = 'full';
+        state.submitting = false;
+        setFeedback('error', msg.message || 'This room already has 2 players.');
+        updateBannerStatus();
+        renderAll();
       }
     });
 
     socket.addEventListener('close', () => {
-      setConnectionStatus('offline', 'Disconnected · Reconnecting…');
-      reconnectTimer = setTimeout(connectWebSocket, 2500);
+      state.submitting = false;
+      if (state.status !== 'full') {
+        state.status = 'offline';
+        updateBannerStatus();
+        renderAll();
+        reconnectTimer = setTimeout(connectWebSocket, 2500);
+      }
     });
 
     socket.addEventListener('error', () => {
+      state.submitting = false;
       setConnectionStatus('offline', 'Connection error');
     });
   }
 
-  // --- Tile Movement Logic ---
+  // --- Tile Movement Logic (Staged Tiles Only) ---
   function findRackIndex(tileId) {
     return state.rack.findIndex((t) => t.id === tileId);
   }
 
-  function removeFromHistory(tileId) {
-    state.placementHistory = state.placementHistory.filter((entry) => entry.tileId !== tileId);
-  }
-
   function placeTileFromRack(tileId, row, col) {
-    if (state.board[row][col] !== null) return false;
+    if (!isMyTurn()) return false;
+    if (getBoardTileAt(row, col) !== null) return false;
+
     const rackIdx = findRackIndex(tileId);
     if (rackIdx === -1) return false;
 
     const [tile] = state.rack.splice(rackIdx, 1);
-    state.board[row][col] = tile;
-    removeFromHistory(tile.id);
-    state.placementHistory.push({ tileId: tile.id, row, col });
+    state.stagedTiles.push({ tile, row, col });
     state.selected = null;
+    clearFeedback();
     renderAll();
     return true;
   }
 
   function moveTileOnBoard(fromRow, fromCol, toRow, toCol) {
+    if (!isMyTurn()) return false;
     if (fromRow === toRow && fromCol === toCol) {
       state.selected = null;
       renderAll();
       return false;
     }
-    if (state.board[toRow][toCol] !== null) return false;
+    if (getBoardTileAt(toRow, toCol) !== null) return false;
 
-    const tile = state.board[fromRow][fromCol];
-    if (!tile) return false;
+    const stagedIdx = getStagedIndexAt(fromRow, fromCol);
+    if (stagedIdx === -1) return false;
 
-    state.board[fromRow][fromCol] = null;
-    state.board[toRow][toCol] = tile;
-    removeFromHistory(tile.id);
-    state.placementHistory.push({ tileId: tile.id, row: toRow, col: toCol });
+    const [entry] = state.stagedTiles.splice(stagedIdx, 1);
+    state.stagedTiles.push({ tile: entry.tile, row: toRow, col: toCol });
     state.selected = null;
+    clearFeedback();
     renderAll();
     return true;
   }
 
   function returnBoardTileToRack(row, col, targetRackIndex = null) {
-    const tile = state.board[row][col];
-    if (!tile) return false;
+    if (!isMyTurn()) return false;
+    const stagedIdx = getStagedIndexAt(row, col);
+    if (stagedIdx === -1) return false;
 
-    state.board[row][col] = null;
-    removeFromHistory(tile.id);
+    const [entry] = state.stagedTiles.splice(stagedIdx, 1);
 
-    if (targetRackIndex !== null && targetRackIndex >= 0 && targetRackIndex <= state.rack.length) {
-      state.rack.splice(targetRackIndex, 0, tile);
+    if (
+      targetRackIndex !== null &&
+      targetRackIndex >= 0 &&
+      targetRackIndex <= state.rack.length
+    ) {
+      state.rack.splice(targetRackIndex, 0, entry.tile);
     } else {
-      state.rack.push(tile);
+      state.rack.push(entry.tile);
     }
 
     state.selected = null;
+    clearFeedback();
     renderAll();
     return true;
   }
 
   function reorderRackTile(draggedTileId, targetTileId) {
+    if (!isMyTurn()) return;
     if (draggedTileId === targetTileId) return;
     const fromIdx = findRackIndex(draggedTileId);
     const toIdx = findRackIndex(targetTileId);
@@ -233,35 +423,31 @@
   }
 
   function undoLastPlacement() {
-    const last = state.placementHistory.pop();
+    if (!isMyTurn()) return;
+    const last = state.stagedTiles.pop();
     if (!last) return;
 
-    const tile = state.board[last.row][last.col];
-    if (tile) {
-      state.board[last.row][last.col] = null;
-      state.rack.push(tile);
-    }
+    state.rack.push(last.tile);
     state.selected = null;
+    clearFeedback();
     renderAll();
   }
 
   function recallAllTiles() {
-    if (state.placementHistory.length === 0) return;
+    if (!isMyTurn() || state.stagedTiles.length === 0) return;
 
-    while (state.placementHistory.length > 0) {
-      const entry = state.placementHistory.pop();
-      const tile = state.board[entry.row][entry.col];
-      if (tile) {
-        state.board[entry.row][entry.col] = null;
-        state.rack.push(tile);
-      }
+    while (state.stagedTiles.length > 0) {
+      const entry = state.stagedTiles.pop();
+      state.rack.push(entry.tile);
     }
 
     state.selected = null;
+    clearFeedback();
     renderAll();
   }
 
   function shuffleRack() {
+    if (!isMyTurn()) return;
     for (let i = state.rack.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
       [state.rack[i], state.rack[j]] = [state.rack[j], state.rack[i]];
@@ -269,6 +455,58 @@
     state.selected = null;
     renderRack();
     updateControls();
+  }
+
+  function submitPlayWord() {
+    if (!isMyTurn()) return;
+    if (state.stagedTiles.length === 0) {
+      setFeedback('error', 'Place tiles on the board before playing a word.');
+      updateControls();
+      return;
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setFeedback('error', 'Not connected to the server.');
+      updateControls();
+      return;
+    }
+
+    state.submitting = true;
+    state.selected = null;
+    clearFeedback();
+    updateControls();
+
+    socket.send(
+      JSON.stringify({
+        type: 'submit_move',
+        placements: state.stagedTiles.map(({ tile, row, col }) => ({
+          tileId: tile.id,
+          row,
+          col,
+        })),
+      })
+    );
+  }
+
+  function submitPassTurn() {
+    if (!isMyTurn()) return;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setFeedback('error', 'Not connected to the server.');
+      updateControls();
+      return;
+    }
+
+    // Recall any unsubmitted staged tiles back to the rack before passing
+    while (state.stagedTiles.length > 0) {
+      const entry = state.stagedTiles.pop();
+      state.rack.push(entry.tile);
+    }
+
+    state.submitting = true;
+    state.selected = null;
+    clearFeedback();
+    renderAll();
+
+    socket.send(JSON.stringify({ type: 'pass_turn' }));
   }
 
   // --- Rendering Helpers ---
@@ -288,38 +526,67 @@
     return svg;
   }
 
-  function createTileElement(tile, source, coords = null) {
+  function isLastMoveCoord(row, col) {
+    if (!state.lastMove || state.lastMove.type !== 'play' || !Array.isArray(state.lastMove.coords)) {
+      return false;
+    }
+    return state.lastMove.coords.some((c) => c.row === row && c.col === col);
+  }
+
+  function createTileElement(tile, source, coords = null, locked = false) {
+    const canInteract = !locked && isMyTurn();
+    const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
+
     const el = document.createElement('div');
     el.className = 'tile';
-    el.draggable = true;
-    el.tabIndex = 0;
+    el.draggable = canInteract;
+    el.tabIndex = canInteract ? 0 : -1;
     el.dataset.tileId = tile.id;
     el.dataset.source = source;
-    el.setAttribute('role', 'button');
-    el.setAttribute('aria-label', `Tile ${tile.letter}, ${tile.points} points`);
+    el.setAttribute('role', locked ? 'img' : 'button');
+    el.setAttribute(
+      'aria-label',
+      `${formatTileLabel(tile)}, ${tile.points} points${locked ? ', locked on board' : ''}`
+    );
 
-    if (source === 'board') {
-      el.classList.add('is-staged');
+    if (isBlank) {
+      el.classList.add('is-blank');
     }
 
-    if (state.selected && state.selected.tileId === tile.id) {
+    if (source === 'board') {
+      if (locked) {
+        el.classList.add('is-locked');
+        if (coords && isLastMoveCoord(coords.row, coords.col)) {
+          el.classList.add('is-last-move');
+        }
+      } else {
+        el.classList.add('is-staged');
+      }
+    }
+
+    if (canInteract && state.selected && state.selected.tileId === tile.id) {
       el.classList.add('is-selected');
     }
 
     const letterSpan = document.createElement('span');
     letterSpan.className = 'tile-letter';
-    letterSpan.textContent = tile.letter;
+    letterSpan.textContent = isBlank ? '' : tile.letter;
 
     const pointsSpan = document.createElement('span');
     pointsSpan.className = 'tile-points';
-    pointsSpan.textContent = tile.points;
+    pointsSpan.textContent = isBlank ? '' : String(tile.points);
 
     el.appendChild(letterSpan);
     el.appendChild(pointsSpan);
 
+    if (!canInteract) {
+      return el;
+    }
+
     // Click-to-select & return logic
     el.addEventListener('click', (event) => {
       event.stopPropagation();
+      if (!isMyTurn()) return;
 
       if (source === 'rack') {
         if (state.selected && state.selected.tileId === tile.id) {
@@ -329,8 +596,11 @@
         }
         renderAll();
       } else if (source === 'board' && coords) {
-        // Clicking an already-selected board tile returns it straight to the rack
-        if (state.selected && state.selected.source === 'board' && state.selected.tileId === tile.id) {
+        if (
+          state.selected &&
+          state.selected.source === 'board' &&
+          state.selected.tileId === tile.id
+        ) {
           returnBoardTileToRack(coords.row, coords.col);
         } else {
           state.selected = {
@@ -346,6 +616,10 @@
 
     // Drag events
     el.addEventListener('dragstart', (event) => {
+      if (!isMyTurn()) {
+        event.preventDefault();
+        return;
+      }
       const payload = {
         source,
         tileId: tile.id,
@@ -371,13 +645,13 @@
     // Allow reordering tiles directly on the rack via drag-and-drop
     if (source === 'rack') {
       el.addEventListener('dragover', (event) => {
-        if (state.dragPayload && state.dragPayload.source === 'rack') {
+        if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'rack') {
           event.preventDefault();
         }
       });
 
       el.addEventListener('drop', (event) => {
-        if (!state.dragPayload) return;
+        if (!isMyTurn() || !state.dragPayload) return;
         if (state.dragPayload.source === 'rack') {
           event.preventDefault();
           event.stopPropagation();
@@ -399,10 +673,41 @@
     rackEl.classList.remove('drag-over');
   }
 
+  function renderScoreboard() {
+    const p1 = state.players[0] || { seat: 1, name: 'Player 1', score: 0, connected: false };
+    const p2 = state.players[1] || { seat: 2, name: 'Player 2', score: 0, connected: false };
+
+    const p1Role =
+      state.seat === 1 ? ' (You)' : p1.connected ? ' (Opponent)' : ' (Waiting…)';
+    const p2Role =
+      state.seat === 2 ? ' (You)' : p2.connected ? ' (Opponent)' : ' (Waiting…)';
+
+    player1NameEl.textContent = `Player 1${p1Role}`;
+    player2NameEl.textContent = `Player 2${p2Role}`;
+    player1ScoreEl.textContent = String(p1.score || 0);
+    player2ScoreEl.textContent = String(p2.score || 0);
+
+    const p1Active = state.status === 'playing' && state.started && state.turnIndex === 0;
+    const p2Active = state.status === 'playing' && state.started && state.turnIndex === 1;
+
+    player1CardEl.classList.toggle('is-active-turn', p1Active);
+    player2CardEl.classList.toggle('is-active-turn', p2Active);
+    player1CardEl.classList.toggle('is-waiting', !p1.connected);
+    player2CardEl.classList.toggle('is-waiting', !p2.connected);
+
+    player1TurnBadgeEl.hidden = !p1Active;
+    player2TurnBadgeEl.hidden = !p2Active;
+    player1TurnBadgeEl.textContent = 'Turn';
+    player2TurnBadgeEl.textContent = 'Turn';
+
+    bagCountEl.textContent = `Bag: ${state.bagCount} tile${state.bagCount === 1 ? '' : 's'} left`;
+  }
+
   function renderBoard() {
     boardEl.innerHTML = '';
     const fragment = document.createDocumentFragment();
-    const hasSelection = state.selected !== null;
+    const myTurn = isMyTurn();
+    const hasSelection = myTurn && state.selected !== null;
 
     for (let r = 0; r < BOARD_SIZE; r += 1) {
       for (let c = 0; c < BOARD_SIZE; c += 1) {
@@ -417,13 +722,19 @@
           cell.classList.add(`bonus-${bonus}`);
         }
 
-        const tile = state.board[r][c];
+        const entry = getBoardTileAt(r, c);
         const coordLabel = `Row ${r + 1}, Column ${c + 1}`;
         const bonusAria = bonus ? `, ${BONUS_META[bonus].aria}` : '';
 
-        if (tile) {
-          cell.setAttribute('aria-label', `${coordLabel}${bonusAria}, tile ${tile.letter}`);
-          cell.appendChild(createTileElement(tile, 'board', { row: r, col: c }));
+        if (entry) {
+          const tileLabel = entry.tile.isBlank ? 'blank' : entry.tile.letter;
+          cell.setAttribute(
+            'aria-label',
+            `${coordLabel}${bonusAria}, tile ${tileLabel}${entry.locked ? ' (locked)' : ''}`
+          );
+          cell.appendChild(
+            createTileElement(entry.tile, 'board', { row: r, col: c }, entry.locked)
+          );
         } else {
           cell.classList.add('is-empty');
           if (hasSelection) {
@@ -452,7 +763,7 @@
 
           // Click empty square to place selected tile
           cell.addEventListener('click', () => {
-            if (!state.selected) return;
+            if (!isMyTurn() || !state.selected) return;
             if (state.selected.source === 'rack') {
               placeTileFromRack(state.selected.tileId, r, c);
             } else if (state.selected.source === 'board') {
@@ -462,7 +773,7 @@
 
           // Drop target for dragging onto empty board square
           cell.addEventListener('dragover', (event) => {
-            if (!state.dragPayload) return;
+            if (!isMyTurn() || !state.dragPayload) return;
             event.preventDefault();
             if (event.dataTransfer) {
               event.dataTransfer.dropEffect = 'move';
@@ -470,7 +781,7 @@
           });
 
           cell.addEventListener('dragenter', (event) => {
-            if (!state.dragPayload) return;
+            if (!isMyTurn() || !state.dragPayload) return;
             event.preventDefault();
             cell.classList.add('drag-over');
           });
@@ -482,6 +793,7 @@
           cell.addEventListener('drop', (event) => {
             event.preventDefault();
             cell.classList.remove('drag-over');
+            if (!isMyTurn()) return;
 
             let payload = state.dragPayload;
             if (!payload && event.dataTransfer) {
@@ -510,44 +822,90 @@
 
   function renderRack() {
     rackEl.innerHTML = '';
+    const myTurn = isMyTurn();
+
+    rackWrapperEl.classList.toggle('is-disabled', !myTurn);
+    rackEl.setAttribute('aria-disabled', String(!myTurn));
+
+    if (!state.started) {
+      const emptyMsg = document.createElement('span');
+      emptyMsg.className = 'rack-empty-message';
+      emptyMsg.textContent =
+        state.status === 'full'
+          ? 'Room is full — open a new link to start a game'
+          : 'Waiting for Player 2 to join and deal tiles…';
+      rackEl.appendChild(emptyMsg);
+      return;
+    }
 
     if (state.rack.length === 0) {
       const emptyMsg = document.createElement('span');
       emptyMsg.className = 'rack-empty-message';
-      emptyMsg.textContent = 'All tiles placed — click Recall All or drag tiles back here';
+      emptyMsg.textContent =
+        state.stagedTiles.length > 0
+          ? 'All tiles placed — click Play Word or Recall All'
+          : 'No tiles remaining in rack';
       rackEl.appendChild(emptyMsg);
       return;
     }
 
     const fragment = document.createDocumentFragment();
     for (const tile of state.rack) {
-      fragment.appendChild(createTileElement(tile, 'rack'));
+      fragment.appendChild(createTileElement(tile, 'rack', null, false));
     }
     rackEl.appendChild(fragment);
   }
 
   function updateControls() {
-    const placedCount = state.placementHistory.length;
-    undoBtn.disabled = placedCount === 0;
-    recallBtn.disabled = placedCount === 0;
-    shuffleBtn.disabled = state.rack.length < 2;
+    const myTurn = isMyTurn();
+    const placedCount = state.stagedTiles.length;
 
-    if (state.selected && state.selected.source === 'rack') {
+    shuffleBtn.disabled = !myTurn || state.rack.length < 2;
+    undoBtn.disabled = !myTurn || placedCount === 0;
+    recallBtn.disabled = !myTurn || placedCount === 0;
+    passBtn.disabled = !myTurn;
+    playWordBtn.disabled = !myTurn || placedCount === 0;
+
+    interactionHintEl.classList.remove('is-error', 'is-success');
+
+    if (state.feedback) {
+      interactionHintEl.textContent = state.feedback.text;
+      interactionHintEl.classList.add(
+        state.feedback.kind === 'error' ? 'is-error' : 'is-success'
+      );
+      return;
+    }
+
+    if (state.status === 'full') {
+      interactionHintEl.textContent = 'This room already has 2 players.';
+      interactionHintEl.classList.add('is-error');
+    } else if (!state.started) {
+      interactionHintEl.textContent =
+        'Share the invite link so Player 2 can join and deal tiles';
+    } else if (state.status !== 'playing') {
+      interactionHintEl.textContent = 'Waiting for your opponent to reconnect…';
+    } else if (!myTurn) {
+      const activePlayer = state.players[state.turnIndex];
+      const activeName = activePlayer ? activePlayer.name : 'Opponent';
+      interactionHintEl.textContent = `${activeName} is taking their turn — your rack unlocks next`;
+    } else if (state.selected && state.selected.source === 'rack') {
       const tile = state.rack.find((t) => t.id === state.selected.tileId);
       interactionHintEl.textContent = tile
-        ? `Selected "${tile.letter}" — click any open square on the board to place it`
+        ? `Selected ${formatTileLabel(tile)} — click any open square on the board to place it`
         : 'Click any open square to place your tile';
     } else if (state.selected && state.selected.source === 'board') {
       interactionHintEl.textContent =
         'Click an open square to move this tile, or click it again to return to rack';
     } else if (placedCount > 0) {
-      interactionHintEl.textContent = `${placedCount} tile${placedCount === 1 ? '' : 's'} placed on board`;
+      interactionHintEl.textContent = `${placedCount} tile${placedCount === 1 ? '' : 's'} placed — click Play Word to submit`;
     } else {
-      interactionHintEl.textContent = 'Click a tile or drag it onto any open square';
+      interactionHintEl.textContent =
+        'Your turn: drag or click tiles onto the board, then click Play Word';
     }
   }
 
   function renderAll() {
+    renderScoreboard();
     renderBoard();
     renderRack();
     updateControls();
@@ -555,7 +913,7 @@
 
   // --- Rack Drop & Click-to-Return Handlers ---
   rackEl.addEventListener('dragover', (event) => {
-    if (state.dragPayload && state.dragPayload.source === 'board') {
+    if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'board') {
       event.preventDefault();
       rackEl.classList.add('drag-over');
     }
@@ -569,14 +927,14 @@
 
   rackEl.addEventListener('drop', (event) => {
     rackEl.classList.remove('drag-over');
-    if (state.dragPayload && state.dragPayload.source === 'board') {
+    if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'board') {
       event.preventDefault();
       returnBoardTileToRack(state.dragPayload.row, state.dragPayload.col);
     }
   });
 
   rackEl.addEventListener('click', () => {
-    if (state.selected && state.selected.source === 'board') {
+    if (isMyTurn() && state.selected && state.selected.source === 'board') {
       returnBoardTileToRack(state.selected.row, state.selected.col);
     }
   });
@@ -585,6 +943,8 @@
   shuffleBtn.addEventListener('click', shuffleRack);
   undoBtn.addEventListener('click', undoLastPlacement);
   recallBtn.addEventListener('click', recallAllTiles);
+  passBtn.addEventListener('click', submitPassTurn);
+  playWordBtn.addEventListener('click', submitPlayWord);
 
   copyRoomBtn.addEventListener('click', async () => {
     const inviteUrl = window.location.href;
@@ -610,7 +970,7 @@
       state.selected = null;
       renderAll();
     } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
-      if (state.placementHistory.length > 0) {
+      if (isMyTurn() && state.stagedTiles.length > 0) {
         event.preventDefault();
         undoLastPlacement();
       }
