@@ -102,6 +102,11 @@
           </div>
 
           <div class="rack-actions rack-actions-turn">
+            <span id="swap-btn-wrap" class="swap-btn-wrap">
+              <button id="swap-btn" type="button" class="action-btn action-btn-swap" disabled>
+                Swap
+              </button>
+            </span>
             <button id="pass-btn" type="button" class="action-btn action-btn-pass" disabled>
               Pass
             </button>
@@ -159,6 +164,35 @@
       <div id="blank-letter-grid" class="blank-letter-grid" role="group" aria-label="Alphabet letter choices"></div>
       <div class="modal-footer">
         <button id="blank-modal-cancel" type="button" class="action-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div
+    id="swap-tiles-modal"
+    class="modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="swap-modal-title"
+    hidden
+  >
+    <div class="modal-card swap-modal-card">
+      <div class="modal-header">
+        <h2 id="swap-modal-title" class="modal-title">Swap Tiles</h2>
+        <p id="swap-modal-subtitle" class="modal-subtitle">
+          Tap 1 to 7 tiles to discard and draw replacements. Swapping uses your turn.
+        </p>
+      </div>
+      <div id="swap-tile-grid" class="swap-tile-grid" role="group" aria-label="Select rack tiles to swap"></div>
+      <div class="swap-modal-meta">
+        <span id="swap-selection-summary" class="swap-selection-summary">0 tiles selected</span>
+        <button id="swap-select-all-btn" type="button" class="swap-link-btn">Select All</button>
+      </div>
+      <div class="modal-footer swap-modal-footer">
+        <button id="swap-modal-cancel" type="button" class="action-btn">Cancel</button>
+        <button id="swap-modal-confirm" type="button" class="action-btn action-btn-play" disabled>
+          Confirm Swap (0 tiles)
+        </button>
       </div>
     </div>
   </div>

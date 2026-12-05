@@ -8,8 +8,10 @@ const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 3000;
 const BOARD_SIZE = 15;
 const RACK_SIZE = 7;
+const MIN_BAG_FOR_SWAP = 7;
 const CENTER_COORD = 7;
 const BINGO_BONUS = 50;
+const VOWEL_LETTERS = new Set(['A', 'E', 'I', 'O', 'U', '_', ' ']);
 const DICTIONARY_PATH = path.join(__dirname, 'dictionary.txt');
 const CUSTOM_WORDS_PATH = path.join(__dirname, 'custom-words.txt');
 
@@ -162,6 +164,30 @@ function createEmptyBoard() {
   return Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null));
 }
 
+function isVowelTile(tile) {
+  if (!tile) return false;
+  if (tile.isBlank) return true;
+  const letter = typeof tile.letter === 'string' ? tile.letter.toUpperCase() : '';
+  return VOWEL_LETTERS.has(letter);
+}
+
+function countVowels(tiles) {
+  if (!Array.isArray(tiles)) return 0;
+  let count = 0;
+  for (const tile of tiles) {
+    if (isVowelTile(tile)) count += 1;
+  }
+  return count;
+}
+
+function shuffleInPlace(items) {
+  for (let i = items.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(i + 1);
+    [items[i], items[j]] = [items[j], items[i]];
+  }
+  return items;
+}
+
 function createTileBag() {
   const bag = [];
   let seq = 1;
@@ -177,20 +203,140 @@ function createTileBag() {
     }
   }
 
-  for (let i = bag.length - 1; i > 0; i -= 1) {
-    const j = crypto.randomInt(i + 1);
-    [bag[i], bag[j]] = [bag[j], bag[i]];
-  }
-
-  return bag;
+  return shuffleInPlace(bag);
 }
 
-function drawTiles(bag, count) {
-  const drawn = [];
-  for (let i = 0; i < count && bag.length > 0; i += 1) {
-    drawn.push(bag.pop());
+function pullMatchingTile(bag, predicate) {
+  if (bag.length === 0) return null;
+
+  if (typeof predicate === 'function') {
+    const matchingIndices = [];
+    for (let i = 0; i < bag.length; i += 1) {
+      if (predicate(bag[i])) {
+        matchingIndices.push(i);
+      }
+    }
+    if (matchingIndices.length > 0) {
+      const chosenIdx = matchingIndices[crypto.randomInt(matchingIndices.length)];
+      return bag.splice(chosenIdx, 1)[0];
+    }
   }
+
+  const randomIdx = crypto.randomInt(bag.length);
+  return bag.splice(randomIdx, 1)[0];
+}
+
+/**
+ * Smart Rack Smoothing draw:
+ * Draws up to `count` tiles from `bag` relative to `currentRack` so racks stay playable.
+ * Vowels include A, E, I, O, U, and blanks ('_' / ' ').
+ * - vowels < 2: attempt to pull a vowel (fallback to any tile)
+ * - vowels >= 4: attempt to pull a consonant (fallback to any tile)
+ * - 2 or 3 vowels: pull a completely random tile
+ */
+function drawTiles(bag, count, currentRack = []) {
+  const drawn = [];
+  const workingRack = Array.isArray(currentRack) ? [...currentRack] : [];
+
+  for (let i = 0; i < count && bag.length > 0; i += 1) {
+    const vowelCount = countVowels(workingRack);
+    let tile;
+
+    if (vowelCount < 2) {
+      tile = pullMatchingTile(bag, isVowelTile);
+    } else if (vowelCount >= 4) {
+      tile = pullMatchingTile(bag, (candidate) => !isVowelTile(candidate));
+    } else {
+      tile = pullMatchingTile(bag, null);
+    }
+
+    if (!tile) break;
+    workingRack.push(tile);
+    drawn.push(tile);
+  }
+
   return drawn;
+}
+
+/**
+ * Validates and executes a Scrabble tile swap/exchange:
+ * - Requires at least MIN_BAG_FOR_SWAP (7) tiles in the bag
+ * - Requires 1..7 unique tileIds present in `rack`
+ * - Draws smoothed replacement tiles FIRST, then shuffles returned tiles back into `bag`
+ */
+function validateAndExecuteSwap(bag, rack, rawTileIds) {
+  if (!Array.isArray(bag) || bag.length < MIN_BAG_FOR_SWAP) {
+    return {
+      ok: false,
+      error: `Cannot swap tiles when fewer than ${MIN_BAG_FOR_SWAP} tiles remain in the bag.`,
+    };
+  }
+
+  if (!Array.isArray(rawTileIds) || rawTileIds.length === 0) {
+    return {
+      ok: false,
+      error: 'Select between 1 and 7 tiles from your rack to swap.',
+    };
+  }
+
+  if (rawTileIds.length > RACK_SIZE) {
+    return {
+      ok: false,
+      error: `You can swap at most ${RACK_SIZE} tiles at once.`,
+    };
+  }
+
+  const rackById = new Map(rack.map((tile) => [tile.id, tile]));
+  const selectedIds = new Set();
+
+  for (const tileId of rawTileIds) {
+    if (typeof tileId !== 'string' || !rackById.has(tileId)) {
+      return {
+        ok: false,
+        error: 'One or more selected tiles are not in your rack.',
+      };
+    }
+    if (selectedIds.has(tileId)) {
+      return {
+        ok: false,
+        error: 'Duplicate tile detected in swap selection.',
+      };
+    }
+    selectedIds.add(tileId);
+  }
+
+  if (selectedIds.size > bag.length) {
+    return {
+      ok: false,
+      error: 'Not enough tiles remaining in the bag to complete this swap.',
+    };
+  }
+
+  const keptTiles = [];
+  const returnedTiles = [];
+  for (const tile of rack) {
+    if (selectedIds.has(tile.id)) {
+      returnedTiles.push(tile);
+    } else {
+      keptTiles.push(tile);
+    }
+  }
+
+  // Draw replacements first (with smart smoothing against kept tiles) so returned tiles cannot be redrawn
+  const drawnTiles = drawTiles(bag, returnedTiles.length, keptTiles);
+
+  // Shuffle returned tiles back into the bag
+  bag.push(...returnedTiles);
+  shuffleInPlace(bag);
+
+  return {
+    ok: true,
+    newRack: [...keptTiles, ...drawnTiles],
+    keptTiles,
+    drawnTiles,
+    returnedTiles,
+    swappedCount: returnedTiles.length,
+  };
 }
 
 function generateRoomId() {
@@ -705,8 +851,8 @@ function joinRoom(ws, requestedRoomId) {
   if (!room.started && room.seats[0] && room.seats[1]) {
     room.started = true;
     room.turnIndex = 0;
-    room.seats[0].rack = drawTiles(room.bag, RACK_SIZE);
-    room.seats[1].rack = drawTiles(room.bag, RACK_SIZE);
+    room.seats[0].rack = drawTiles(room.bag, RACK_SIZE, []);
+    room.seats[1].rack = drawTiles(room.bag, RACK_SIZE, []);
   }
 
   const connectedCount = room.seats.filter((s) => s && s.connected).length;
@@ -766,7 +912,7 @@ function handleSubmitMove(ws, message) {
   player.rack = player.rack.filter((tile) => !usedIds.has(tile.id));
   const needed = Math.max(0, RACK_SIZE - player.rack.length);
   if (needed > 0 && room.bag.length > 0) {
-    player.rack.push(...drawTiles(room.bag, needed));
+    player.rack.push(...drawTiles(room.bag, needed, player.rack));
   }
 
   player.score += result.scoreDelta;
@@ -828,6 +974,55 @@ function handlePassTurn(ws) {
   broadcastRoomState(room);
 }
 
+function handleSwapTiles(ws, message) {
+  const { roomId, seatIndex } = ws.meta || {};
+  if (!roomId || !rooms[roomId] || typeof seatIndex !== 'number') {
+    sendJson(ws, { type: 'move_error', message: 'You are not in an active game room.' });
+    return;
+  }
+
+  const room = rooms[roomId];
+  if (!room.started || room.status !== 'playing') {
+    sendJson(ws, { type: 'move_error', message: 'Waiting for both players to be connected.' });
+    return;
+  }
+
+  if (room.turnIndex !== seatIndex) {
+    sendJson(ws, { type: 'move_error', message: 'It is not your turn.' });
+    return;
+  }
+
+  const player = room.seats[seatIndex];
+  const result = validateAndExecuteSwap(room.bag, player.rack, message.tileIds);
+
+  if (!result.ok) {
+    sendJson(ws, { type: 'move_error', message: result.error });
+    return;
+  }
+
+  player.rack = result.newRack;
+  room.consecutivePasses = 0;
+  room.moveCount += 1;
+
+  const tileWord = result.swappedCount === 1 ? 'tile' : 'tiles';
+  room.lastMove = {
+    type: 'swap',
+    seat: player.seat,
+    playerName: player.name,
+    scoreDelta: 0,
+    swappedCount: result.swappedCount,
+    words: [],
+    wordDetails: [],
+    isBingo: false,
+    bingoBonus: 0,
+    summary: `${player.name} swapped ${result.swappedCount} ${tileWord}.`,
+    coords: [],
+  };
+  room.turnIndex = 1 - room.turnIndex;
+
+  broadcastRoomState(room);
+}
+
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const requestedRoomId = url.searchParams.get('room');
@@ -848,6 +1043,8 @@ wss.on('connection', (ws, req) => {
       handleSubmitMove(ws, message);
     } else if (message.type === 'pass_turn') {
       handlePassTurn(ws);
+    } else if (message.type === 'swap_tiles') {
+      handleSwapTiles(ws, message);
     } else if (message.type === 'ping') {
       sendJson(ws, { type: 'pong', timestamp: Date.now() });
     }
@@ -874,11 +1071,15 @@ if (require.main === module) {
 module.exports = {
   TILE_DISTRIBUTION,
   BONUS_COORDS,
+  MIN_BAG_FOR_SWAP,
+  VOWEL_LETTERS,
   bonusGrid,
   loadDictionary,
   dictionary,
   dictionaryInfo,
   isValidWord,
+  isVowelTile,
+  countVowels,
   scoreWord,
   traceWord,
   formatPlaySummary,
@@ -886,5 +1087,7 @@ module.exports = {
   createTileBag,
   drawTiles,
   validateAndScoreMove,
+  validateAndExecuteSwap,
+  rooms,
   server,
 };

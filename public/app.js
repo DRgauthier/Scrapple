@@ -1,6 +1,7 @@
 (() => {
   const BOARD_SIZE = 15;
   const RACK_SIZE = 7;
+  const MIN_BAG_FOR_SWAP = 7;
 
   // Authentic 15x15 Scrabble bonus square coordinates (0-indexed [row, col])
   const BONUS_COORDS = {
@@ -75,6 +76,8 @@
   const shuffleBtn = document.getElementById('shuffle-btn');
   const undoBtn = document.getElementById('undo-btn');
   const recallBtn = document.getElementById('recall-btn');
+  const swapBtn = document.getElementById('swap-btn');
+  const swapBtnWrap = document.getElementById('swap-btn-wrap');
   const passBtn = document.getElementById('pass-btn');
   const playWordBtn = document.getElementById('play-word-btn');
 
@@ -87,6 +90,13 @@
   const blankModalEl = document.getElementById('blank-letter-modal');
   const blankLetterGridEl = document.getElementById('blank-letter-grid');
   const blankModalCancelBtn = document.getElementById('blank-modal-cancel');
+
+  const swapModalEl = document.getElementById('swap-tiles-modal');
+  const swapTileGridEl = document.getElementById('swap-tile-grid');
+  const swapSelectionSummaryEl = document.getElementById('swap-selection-summary');
+  const swapSelectAllBtn = document.getElementById('swap-select-all-btn');
+  const swapModalCancelBtn = document.getElementById('swap-modal-cancel');
+  const swapModalConfirmBtn = document.getElementById('swap-modal-confirm');
 
   // Client Game State (synced with server)
   const state = {
@@ -111,6 +121,8 @@
     submitting: false,
     feedback: null, // { kind: 'error' | 'success', text: string }
     pendingBlankTileId: null,
+    swapModalOpen: false,
+    swapSelectedIds: new Set(),
   };
 
   let socket = null;
@@ -239,6 +251,195 @@
     blankLetterGridEl.appendChild(fragment);
   }
 
+  function closeSwapModal() {
+    state.swapModalOpen = false;
+    state.swapSelectedIds.clear();
+    if (swapModalEl) {
+      swapModalEl.hidden = true;
+    }
+  }
+
+  function toggleSwapTileSelection(tileId) {
+    if (!state.swapModalOpen) return;
+    if (state.swapSelectedIds.has(tileId)) {
+      state.swapSelectedIds.delete(tileId);
+    } else {
+      state.swapSelectedIds.add(tileId);
+    }
+    renderSwapModal();
+  }
+
+  function toggleSelectAllSwapTiles() {
+    if (!state.swapModalOpen) return;
+    const rackTiles = getRackTiles();
+    if (rackTiles.length === 0) return;
+
+    if (state.swapSelectedIds.size === rackTiles.length) {
+      state.swapSelectedIds.clear();
+    } else {
+      state.swapSelectedIds.clear();
+      for (const tile of rackTiles) {
+        state.swapSelectedIds.add(tile.id);
+      }
+    }
+    renderSwapModal();
+  }
+
+  function renderSwapModal() {
+    if (!state.swapModalOpen || !swapModalEl || !swapTileGridEl) return;
+
+    const rackTiles = getRackTiles();
+    const validIds = new Set(rackTiles.map((tile) => tile.id));
+    for (const id of Array.from(state.swapSelectedIds)) {
+      if (!validIds.has(id)) {
+        state.swapSelectedIds.delete(id);
+      }
+    }
+
+    swapTileGridEl.innerHTML = '';
+    const fragment = document.createDocumentFragment();
+
+    for (const tile of rackTiles) {
+      const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
+      const isSelected = state.swapSelectedIds.has(tile.id);
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'swap-tile-choice';
+      if (isBlank) btn.classList.add('is-blank');
+      if (isSelected) btn.classList.add('is-selected');
+      btn.dataset.tileId = tile.id;
+      btn.setAttribute('role', 'checkbox');
+      btn.setAttribute('aria-checked', String(isSelected));
+      btn.setAttribute(
+        'aria-label',
+        `${formatTileLabel(tile)}, ${isBlank ? 0 : tile.points} points${
+          isSelected ? ', selected to swap' : ', tap to select for swap'
+        }`
+      );
+
+      const checkEl = document.createElement('span');
+      checkEl.className = 'swap-tile-check';
+      checkEl.setAttribute('aria-hidden', 'true');
+      checkEl.textContent = '✓';
+
+      const letterEl = document.createElement('span');
+      letterEl.className = 'swap-tile-letter';
+      letterEl.textContent = isBlank ? 'BLANK' : tile.letter;
+
+      const pointsEl = document.createElement('span');
+      pointsEl.className = 'swap-tile-points';
+      pointsEl.textContent = isBlank ? '0' : String(tile.points);
+
+      btn.appendChild(checkEl);
+      btn.appendChild(letterEl);
+      btn.appendChild(pointsEl);
+      btn.addEventListener('click', () => toggleSwapTileSelection(tile.id));
+      fragment.appendChild(btn);
+    }
+
+    swapTileGridEl.appendChild(fragment);
+
+    const selectedCount = state.swapSelectedIds.size;
+    const tileWord = selectedCount === 1 ? 'tile' : 'tiles';
+
+    if (swapSelectionSummaryEl) {
+      swapSelectionSummaryEl.textContent = `${selectedCount} ${tileWord} selected`;
+    }
+
+    if (swapSelectAllBtn) {
+      swapSelectAllBtn.textContent =
+        rackTiles.length > 0 && selectedCount === rackTiles.length ? 'Clear' : 'Select All';
+      swapSelectAllBtn.disabled = rackTiles.length === 0;
+    }
+
+    if (swapModalConfirmBtn) {
+      swapModalConfirmBtn.textContent = `Confirm Swap (${selectedCount} ${tileWord})`;
+      swapModalConfirmBtn.disabled =
+        selectedCount === 0 ||
+        !isMyTurn() ||
+        state.bagCount < MIN_BAG_FOR_SWAP ||
+        state.stagedTiles.length > 0;
+    }
+  }
+
+  function openSwapModal() {
+    if (!isMyTurn()) return;
+
+    if (state.bagCount < MIN_BAG_FOR_SWAP) {
+      const msg = 'Bag has fewer than 7 tiles';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
+      updateControls();
+      return;
+    }
+
+    if (state.stagedTiles.length > 0) {
+      const msg = 'Recall tiles to your rack before swapping';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
+      updateControls();
+      return;
+    }
+
+    if (getRackTiles().length === 0) return;
+
+    state.selected = null;
+    state.swapSelectedIds.clear();
+    state.swapModalOpen = true;
+    clearFeedback();
+    if (swapModalEl) {
+      swapModalEl.hidden = false;
+    }
+    renderAll();
+  }
+
+  function submitSwapTiles() {
+    if (!isMyTurn()) return;
+
+    if (state.bagCount < MIN_BAG_FOR_SWAP) {
+      closeSwapModal();
+      const msg = 'Bag has fewer than 7 tiles';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
+      updateControls();
+      return;
+    }
+
+    if (state.stagedTiles.length > 0) {
+      closeSwapModal();
+      const msg = 'Recall tiles to your rack before swapping';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
+      updateControls();
+      return;
+    }
+
+    const tileIds = Array.from(state.swapSelectedIds);
+    if (tileIds.length === 0) return;
+
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      const msg = 'Not connected to the server.';
+      setFeedback('error', msg);
+      showToast('error', msg, '', 4000);
+      updateControls();
+      return;
+    }
+
+    closeSwapModal();
+    state.submitting = true;
+    state.selected = null;
+    clearFeedback();
+    renderAll();
+
+    socket.send(
+      JSON.stringify({
+        type: 'swap_tiles',
+        tileIds,
+      })
+    );
+  }
+
   function setConnectionStatus(dotState, text) {
     statusDotEl.className = `status-dot ${dotState}`;
     turnStatusEl.textContent = text;
@@ -355,11 +556,14 @@
   function syncRackFromServer(serverRack, moveCountChanged) {
     const incoming = Array.isArray(serverRack) ? serverRack : [];
 
-    // Clear staged placements whenever a move/pass occurred or it's not our turn
+    // Clear staged placements and modals whenever a move/pass/swap occurred or it's not our turn
     if (moveCountChanged || state.turnIndex !== state.seat - 1 || state.status !== 'playing') {
       closeBlankModal(false);
+      closeSwapModal();
       state.stagedTiles = [];
       state.selected = null;
+    } else if (state.bagCount < MIN_BAG_FOR_SWAP) {
+      closeSwapModal();
     }
 
     const incomingById = new Map(incoming.map((t) => [t.id, t]));
@@ -455,6 +659,14 @@
 
         setFeedback('success', summary);
         showToast('success', summary, detailParts.join(' · '), 5500);
+      } else if (state.lastMove.type === 'swap') {
+        const count = Number(state.lastMove.swappedCount) || 0;
+        const tileWord = count === 1 ? 'tile' : 'tiles';
+        const summary =
+          state.lastMove.summary ||
+          `${state.lastMove.playerName} swapped ${count} ${tileWord}.`;
+        setFeedback('success', summary);
+        showToast('info', summary, '', 4500);
       } else if (state.lastMove.type === 'pass') {
         const summary =
           state.lastMove.summary || `${state.lastMove.playerName} passed their turn.`;
@@ -504,7 +716,7 @@
     }
 
     if (state.seat !== null && state.turnIndex === state.seat - 1) {
-      setConnectionStatus('ready', 'Your turn · Play a word or pass');
+      setConnectionStatus('ready', 'Your turn · Play, swap, or pass');
     } else {
       const activePlayer = state.players[state.turnIndex];
       const activeName = activePlayer ? activePlayer.name : 'Opponent';
@@ -552,6 +764,7 @@
         applyRoomState(msg);
       } else if (msg.type === 'move_error') {
         state.submitting = false;
+        closeSwapModal();
         const hadStaged = state.stagedTiles.length > 0;
         if (hadStaged) {
           returnStagedTilesToRack();
@@ -568,6 +781,7 @@
       } else if (msg.type === 'room_full') {
         state.status = 'full';
         state.submitting = false;
+        closeSwapModal();
         const fullMessage = msg.message || 'This room already has 2 players.';
         setFeedback('error', fullMessage);
         showToast('error', fullMessage, '', 6000);
@@ -578,6 +792,7 @@
 
     socket.addEventListener('close', () => {
       state.submitting = false;
+      closeSwapModal();
       if (state.status !== 'full') {
         state.status = 'offline';
         updateBannerStatus();
@@ -1258,12 +1473,42 @@
     const myTurn = isMyTurn();
     const placedCount = state.stagedTiles.length;
     const rackCount = getRackTiles().length;
+    const bagTooLowForSwap = state.bagCount < MIN_BAG_FOR_SWAP;
+    const hasStagedTiles = placedCount > 0;
+    const canSwapAction = myTurn && !bagTooLowForSwap && (rackCount > 0 || hasStagedTiles);
 
     shuffleBtn.disabled = !myTurn || rackCount < 2;
     undoBtn.disabled = !myTurn || placedCount === 0;
     recallBtn.disabled = !myTurn || placedCount === 0;
     passBtn.disabled = !myTurn;
     playWordBtn.disabled = !myTurn || placedCount === 0;
+
+    if (swapBtn) {
+      swapBtn.disabled = !canSwapAction;
+      swapBtn.classList.toggle('is-blocked', canSwapAction && hasStagedTiles);
+
+      let swapTooltip;
+      if (bagTooLowForSwap) {
+        swapTooltip = 'Bag has fewer than 7 tiles';
+      } else if (canSwapAction && hasStagedTiles) {
+        swapTooltip = 'Recall tiles to your rack before swapping';
+      } else if (myTurn) {
+        swapTooltip = 'Swap 1 to 7 tiles with the bag';
+      } else {
+        swapTooltip = 'Wait for your turn to swap tiles';
+      }
+
+      swapBtn.title = swapTooltip;
+      if (swapBtnWrap) {
+        swapBtnWrap.title = swapTooltip;
+      }
+      swapBtn.setAttribute(
+        'aria-label',
+        bagTooLowForSwap || (canSwapAction && hasStagedTiles)
+          ? `Swap tiles — ${swapTooltip}`
+          : 'Swap tiles'
+      );
+    }
 
     interactionHintEl.classList.remove('is-error', 'is-success');
 
@@ -1306,6 +1551,9 @@
     renderBoard();
     renderRack();
     updateControls();
+    if (state.swapModalOpen) {
+      renderSwapModal();
+    }
   }
 
   // --- Rack Drop Fallback Handlers ---
@@ -1334,6 +1582,9 @@
   shuffleBtn.addEventListener('click', shuffleRack);
   undoBtn.addEventListener('click', undoLastPlacement);
   recallBtn.addEventListener('click', recallAllTiles);
+  if (swapBtn) {
+    swapBtn.addEventListener('click', openSwapModal);
+  }
   passBtn.addEventListener('click', submitPassTurn);
   playWordBtn.addEventListener('click', submitPlayWord);
 
@@ -1349,6 +1600,30 @@
     blankModalEl.addEventListener('click', (event) => {
       if (event.target === blankModalEl) {
         closeBlankModal(true);
+      }
+    });
+  }
+
+  if (swapSelectAllBtn) {
+    swapSelectAllBtn.addEventListener('click', toggleSelectAllSwapTiles);
+  }
+
+  if (swapModalCancelBtn) {
+    swapModalCancelBtn.addEventListener('click', () => {
+      closeSwapModal();
+      renderAll();
+    });
+  }
+
+  if (swapModalConfirmBtn) {
+    swapModalConfirmBtn.addEventListener('click', submitSwapTiles);
+  }
+
+  if (swapModalEl) {
+    swapModalEl.addEventListener('click', (event) => {
+      if (event.target === swapModalEl) {
+        closeSwapModal();
+        renderAll();
       }
     });
   }
@@ -1380,6 +1655,15 @@
       } else if (/^[a-zA-Z]$/.test(event.key) && !event.metaKey && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         chooseBlankLetter(event.key.toUpperCase());
+      }
+      return;
+    }
+
+    if (state.swapModalOpen) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeSwapModal();
+        renderAll();
       }
       return;
     }

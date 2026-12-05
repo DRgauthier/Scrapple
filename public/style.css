@@ -824,6 +824,28 @@ body {
   }
 }
 
+.swap-btn-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.action-btn-swap:not(:disabled) {
+  background: #f0f4f8;
+  border-color: #b7c8db;
+  color: #254a6b;
+}
+
+.action-btn-swap.is-blocked:not(:disabled) {
+  opacity: 0.65;
+}
+
+@media (hover: hover) {
+  .action-btn-swap:hover:not(:disabled) {
+    background: #e2ecf5;
+    border-color: #93b0cf;
+  }
+}
+
 .action-btn-pass:not(:disabled) {
   background: #f5ede0;
   border-color: #cbb89d;
@@ -1325,6 +1347,161 @@ body {
   justify-content: center;
 }
 
+/* Swap Tiles Modal */
+.swap-modal-card {
+  width: min(100%, 440px);
+}
+
+.swap-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, var(--wood-light) 0%, var(--wood-mid) 72%, var(--wood-dark) 100%);
+  box-shadow:
+    inset 0 2px 3px var(--wood-highlight),
+    inset 0 -3px 6px rgba(24, 11, 3, 0.45);
+}
+
+.swap-tile-choice {
+  position: relative;
+  appearance: none;
+  aspect-ratio: 1;
+  width: 100%;
+  padding: 0;
+  border-radius: 6px;
+  border: 1.5px solid var(--tile-border);
+  background: linear-gradient(155deg, var(--tile-top) 0%, var(--tile-bottom) 100%);
+  color: var(--tile-ink);
+  font-family: "DM Sans", system-ui, sans-serif;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  box-shadow:
+    0 3px 0 var(--tile-edge),
+    0 4px 8px rgba(24, 14, 5, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+
+.swap-tile-choice.is-blank {
+  background: linear-gradient(155deg, #fdf8ec 0%, #efe0c1 100%);
+}
+
+@media (hover: hover) {
+  .swap-tile-choice:hover {
+    transform: translateY(-2px);
+    border-color: var(--tile-selected-ring);
+  }
+}
+
+.swap-tile-choice.is-selected {
+  transform: translateY(-5px) scale(1.04);
+  border-color: var(--tile-selected-ring);
+  box-shadow:
+    0 0 0 2.5px var(--tile-selected-ring),
+    0 5px 0 var(--tile-edge),
+    0 10px 16px rgba(24, 14, 5, 0.4),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.swap-tile-check {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid #b59a72;
+  background: #fcf8ef;
+  color: transparent;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 3px rgba(20, 12, 4, 0.25);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.14s ease;
+}
+
+.swap-tile-choice.is-selected .swap-tile-check {
+  background: var(--tile-selected-ring);
+  border-color: #ffffff;
+  color: #ffffff;
+  transform: scale(1.06);
+}
+
+.swap-tile-letter {
+  font-size: clamp(1rem, 4.2vw, 1.3rem);
+  font-weight: 800;
+  line-height: 1;
+}
+
+.swap-tile-choice.is-blank .swap-tile-letter {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #8f3d16;
+  letter-spacing: 0.02em;
+}
+
+.swap-tile-points {
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  font-size: clamp(0.5rem, 1.7vw, 0.64rem);
+  font-weight: 700;
+  line-height: 1;
+  opacity: 0.78;
+}
+
+.swap-modal-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.swap-selection-summary {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.swap-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: #254a6b;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+@media (hover: hover) {
+  .swap-link-btn:hover {
+    color: #17334c;
+  }
+}
+
+.swap-modal-footer {
+  gap: 10px;
+}
+
+.swap-modal-footer .action-btn {
+  flex: 1 1 auto;
+}
+
 /* Focus Accessibility */
 button:focus-visible,
 .tile:focus-visible,
@@ -1521,17 +1698,26 @@ button:focus-visible,
     grid-template-columns: auto auto;
     justify-content: space-between;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
+  }
+
+  .rack-actions {
+    gap: 3px;
   }
 
   .action-btn {
-    font-size: 0.75rem;
-    padding: 6px 8px;
+    font-size: 0.72rem;
+    padding: 6px 6.5px;
     min-height: 36px;
   }
 
   .action-btn-play {
-    padding: 6px 12px;
+    padding: 6px 10px;
+  }
+
+  .swap-tile-grid {
+    gap: 5px;
+    padding: 10px 7px;
   }
 
   .player-name {
