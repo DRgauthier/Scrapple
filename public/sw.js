@@ -1,4 +1,4 @@
-const CACHE_NAME = 'scrapple-shell-v1';
+const CACHE_NAME = 'scrapple-shell-v2';
 
 const CORE_SHELL_ASSETS = [
   '/',
