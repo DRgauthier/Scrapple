@@ -2,9 +2,18 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="description" content="Scrapple — A self-hosted multiplayer Scrabble web game." />
+  <meta name="theme-color" content="#2c221e" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Scrapple" />
   <title>Scrapple — Multiplayer Scrabble</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -35,7 +44,7 @@
           title="Copy invite link"
           aria-label="Copy room invite link"
         >
-          Copy Link
+          Copy<span class="btn-label-extra"> Link</span>
         </button>
       </div>
     </header>
@@ -66,9 +75,11 @@
     </section>
 
     <main class="game-stage">
-      <section class="board-frame" aria-label="15 by 15 Scrabble board">
-        <div id="scrabble-board" class="scrabble-board" role="grid" aria-label="Scrabble board"></div>
-      </section>
+      <div class="board-stage">
+        <section class="board-frame" aria-label="15 by 15 Scrabble board">
+          <div id="scrabble-board" class="scrabble-board" role="grid" aria-label="Scrabble board"></div>
+        </section>
+      </div>
 
       <section class="rack-area" aria-label="Player tile rack and controls">
         <div class="rack-feedback-row">
@@ -85,8 +96,8 @@
             <button id="undo-btn" type="button" class="action-btn" disabled>
               Undo
             </button>
-            <button id="recall-btn" type="button" class="action-btn action-btn-emphasis" disabled>
-              Recall All
+            <button id="recall-btn" type="button" class="action-btn action-btn-emphasis" aria-label="Recall all staged tiles" disabled>
+              Recall<span class="btn-label-extra"> All</span>
             </button>
           </div>
 
@@ -94,8 +105,8 @@
             <button id="pass-btn" type="button" class="action-btn action-btn-pass" disabled>
               Pass
             </button>
-            <button id="play-word-btn" type="button" class="action-btn action-btn-play" disabled>
-              Play Word
+            <button id="play-word-btn" type="button" class="action-btn action-btn-play" aria-label="Play word" disabled>
+              Play<span class="btn-label-extra"> Word</span>
             </button>
           </div>
         </div>

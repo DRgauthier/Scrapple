@@ -1,5 +1,6 @@
 (() => {
   const BOARD_SIZE = 15;
+  const RACK_SIZE = 7;
 
   // Authentic 15x15 Scrabble bonus square coordinates (0-indexed [row, col])
   const BONUS_COORDS = {
@@ -103,9 +104,9 @@
     ],
     lastMove: null,
     committedBoard: Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(null)),
-    rack: [], // Remaining unplaced tiles in player's hand
-    stagedTiles: [], // Array of { tile, row, col, designatedLetter? } placed during current turn
-    selected: null, // { source: 'rack' | 'board', tileId, row?, col? }
+    rackSlots: Array(RACK_SIZE).fill(null), // Fixed 7-slot rack (tile | null) for stable tap/drag reordering
+    stagedTiles: [], // Array of { tile, row, col, designatedLetter?, originSlot? } placed during current turn
+    selected: null, // { source: 'rack', tileId, slotIndex }
     dragPayload: null,
     submitting: false,
     feedback: null, // { kind: 'error' | 'success', text: string }
@@ -199,7 +200,7 @@
       const idx = state.stagedTiles.findIndex((entry) => entry.tile.id === pendingId);
       if (idx !== -1) {
         const [entry] = state.stagedTiles.splice(idx, 1);
-        state.rack.push(entry.tile);
+        insertTileIntoRack(entry.tile, entry.originSlot);
       }
       renderAll();
     }
@@ -282,11 +283,64 @@
     return null;
   }
 
+  function getRackTiles() {
+    return state.rackSlots.filter(Boolean);
+  }
+
+  function findRackSlotIndex(tileId) {
+    return state.rackSlots.findIndex((t) => t !== null && t.id === tileId);
+  }
+
+  function insertTileIntoRack(tile, preferredSlotIndex = null) {
+    if (
+      typeof preferredSlotIndex === 'number' &&
+      preferredSlotIndex >= 0 &&
+      preferredSlotIndex < RACK_SIZE
+    ) {
+      if (state.rackSlots[preferredSlotIndex] === null) {
+        state.rackSlots[preferredSlotIndex] = tile;
+        return;
+      }
+
+      // Shift neighboring tiles toward nearest empty slot so tile inserts at preferredSlotIndex
+      let emptyIdx = -1;
+      for (let dist = 1; dist < RACK_SIZE; dist += 1) {
+        if (preferredSlotIndex + dist < RACK_SIZE && state.rackSlots[preferredSlotIndex + dist] === null) {
+          emptyIdx = preferredSlotIndex + dist;
+          break;
+        }
+        if (preferredSlotIndex - dist >= 0 && state.rackSlots[preferredSlotIndex - dist] === null) {
+          emptyIdx = preferredSlotIndex - dist;
+          break;
+        }
+      }
+
+      if (emptyIdx !== -1) {
+        if (emptyIdx > preferredSlotIndex) {
+          for (let i = emptyIdx; i > preferredSlotIndex; i -= 1) {
+            state.rackSlots[i] = state.rackSlots[i - 1];
+          }
+        } else {
+          for (let i = emptyIdx; i < preferredSlotIndex; i += 1) {
+            state.rackSlots[i] = state.rackSlots[i + 1];
+          }
+        }
+        state.rackSlots[preferredSlotIndex] = tile;
+        return;
+      }
+    }
+
+    const firstEmpty = state.rackSlots.findIndex((slot) => slot === null);
+    if (firstEmpty !== -1) {
+      state.rackSlots[firstEmpty] = tile;
+    }
+  }
+
   function returnStagedTilesToRack() {
     closeBlankModal(false);
     while (state.stagedTiles.length > 0) {
       const entry = state.stagedTiles.pop();
-      state.rack.push(entry.tile);
+      insertTileIntoRack(entry.tile, entry.originSlot);
     }
     state.selected = null;
   }
@@ -317,23 +371,34 @@
     );
     const stagedIds = new Set(state.stagedTiles.map((entry) => entry.tile.id));
 
-    // Preserve local rack ordering for existing tiles, then append newly drawn tiles
-    const preserved = [];
+    // Preserve local rack slot ordering for existing tiles, then fill open slots with newly drawn tiles
+    const nextSlots = Array(RACK_SIZE).fill(null);
     const seen = new Set();
-    for (const oldTile of state.rack) {
-      if (incomingById.has(oldTile.id) && !stagedIds.has(oldTile.id) && !seen.has(oldTile.id)) {
-        preserved.push(incomingById.get(oldTile.id));
+
+    for (let i = 0; i < RACK_SIZE; i += 1) {
+      const oldTile = state.rackSlots[i];
+      if (oldTile && incomingById.has(oldTile.id) && !stagedIds.has(oldTile.id) && !seen.has(oldTile.id)) {
+        nextSlots[i] = incomingById.get(oldTile.id);
         seen.add(oldTile.id);
       }
     }
+
     for (const tile of incoming) {
       if (!stagedIds.has(tile.id) && !seen.has(tile.id)) {
-        preserved.push(tile);
-        seen.add(tile.id);
+        const emptyIdx = nextSlots.findIndex((slot) => slot === null);
+        if (emptyIdx !== -1) {
+          nextSlots[emptyIdx] = tile;
+          seen.add(tile.id);
+        }
       }
     }
 
-    state.rack = preserved;
+    state.rackSlots = nextSlots;
+
+    // Clear selection if the selected tile is no longer in the rack
+    if (state.selected && findRackSlotIndex(state.selected.tileId) === -1) {
+      state.selected = null;
+    }
   }
 
   function applyRoomState(msg) {
@@ -527,21 +592,24 @@
     });
   }
 
-  // --- Tile Movement Logic (Staged Tiles Only) ---
-  function findRackIndex(tileId) {
-    return state.rack.findIndex((t) => t.id === tileId);
-  }
-
+  // --- Tile Movement Logic (Staged Tiles & 7-Slot Rack) ---
   function placeTileFromRack(tileId, row, col) {
     if (!isMyTurn()) return false;
     if (getBoardTileAt(row, col) !== null) return false;
 
-    const rackIdx = findRackIndex(tileId);
-    if (rackIdx === -1) return false;
+    const slotIdx = findRackSlotIndex(tileId);
+    if (slotIdx === -1) return false;
 
-    const [tile] = state.rack.splice(rackIdx, 1);
+    const tile = state.rackSlots[slotIdx];
+    state.rackSlots[slotIdx] = null;
     const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
-    state.stagedTiles.push({ tile, row, col, designatedLetter: null });
+    state.stagedTiles.push({
+      tile,
+      row,
+      col,
+      designatedLetter: null,
+      originSlot: slotIdx,
+    });
     state.selected = null;
     clearFeedback();
     renderAll();
@@ -571,6 +639,7 @@
       row: toRow,
       col: toCol,
       designatedLetter: entry.designatedLetter || null,
+      originSlot: entry.originSlot,
     });
     state.selected = null;
     clearFeedback();
@@ -578,22 +647,15 @@
     return true;
   }
 
-  function returnBoardTileToRack(row, col, targetRackIndex = null) {
+  function returnBoardTileToRack(row, col, targetSlotIndex = null) {
     if (!isMyTurn()) return false;
     const stagedIdx = getStagedIndexAt(row, col);
     if (stagedIdx === -1) return false;
 
     const [entry] = state.stagedTiles.splice(stagedIdx, 1);
-
-    if (
-      targetRackIndex !== null &&
-      targetRackIndex >= 0 &&
-      targetRackIndex <= state.rack.length
-    ) {
-      state.rack.splice(targetRackIndex, 0, entry.tile);
-    } else {
-      state.rack.push(entry.tile);
-    }
+    const preferredSlot =
+      typeof targetSlotIndex === 'number' ? targetSlotIndex : entry.originSlot;
+    insertTileIntoRack(entry.tile, preferredSlot);
 
     state.selected = null;
     clearFeedback();
@@ -601,17 +663,44 @@
     return true;
   }
 
-  function reorderRackTile(draggedTileId, targetTileId) {
-    if (!isMyTurn()) return;
-    if (draggedTileId === targetTileId) return;
-    const fromIdx = findRackIndex(draggedTileId);
-    const toIdx = findRackIndex(targetTileId);
-    if (fromIdx === -1 || toIdx === -1) return;
+  function moveRackTileToSlot(tileId, targetSlotIndex) {
+    if (!isMyTurn()) return false;
+    if (targetSlotIndex < 0 || targetSlotIndex >= RACK_SIZE) return false;
+    const fromIdx = findRackSlotIndex(tileId);
+    if (fromIdx === -1 || fromIdx === targetSlotIndex) return false;
 
-    const [moved] = state.rack.splice(fromIdx, 1);
-    state.rack.splice(toIdx, 0, moved);
+    const temp = state.rackSlots[targetSlotIndex];
+    state.rackSlots[targetSlotIndex] = state.rackSlots[fromIdx];
+    state.rackSlots[fromIdx] = temp;
     state.selected = null;
-    renderRack();
+    renderAll();
+    return true;
+  }
+
+  function reorderRackTile(draggedTileId, targetSlotIndex) {
+    if (!isMyTurn()) return;
+    if (targetSlotIndex < 0 || targetSlotIndex >= RACK_SIZE) return;
+    const fromIdx = findRackSlotIndex(draggedTileId);
+    if (fromIdx === -1 || fromIdx === targetSlotIndex) return;
+
+    const moved = state.rackSlots[fromIdx];
+    if (state.rackSlots[targetSlotIndex] === null) {
+      state.rackSlots[targetSlotIndex] = moved;
+      state.rackSlots[fromIdx] = null;
+    } else if (fromIdx < targetSlotIndex) {
+      for (let i = fromIdx; i < targetSlotIndex; i += 1) {
+        state.rackSlots[i] = state.rackSlots[i + 1];
+      }
+      state.rackSlots[targetSlotIndex] = moved;
+    } else {
+      for (let i = fromIdx; i > targetSlotIndex; i -= 1) {
+        state.rackSlots[i] = state.rackSlots[i - 1];
+      }
+      state.rackSlots[targetSlotIndex] = moved;
+    }
+
+    state.selected = null;
+    renderAll();
   }
 
   function undoLastPlacement() {
@@ -619,7 +708,7 @@
     const last = state.stagedTiles.pop();
     if (!last) return;
 
-    state.rack.push(last.tile);
+    insertTileIntoRack(last.tile, last.originSlot);
     state.selected = null;
     clearFeedback();
     renderAll();
@@ -635,13 +724,21 @@
 
   function shuffleRack() {
     if (!isMyTurn()) return;
-    for (let i = state.rack.length - 1; i > 0; i -= 1) {
+    const tiles = getRackTiles();
+    if (tiles.length < 2) return;
+
+    for (let i = tiles.length - 1; i > 0; i -= 1) {
       const j = Math.floor(Math.random() * (i + 1));
-      [state.rack[i], state.rack[j]] = [state.rack[j], state.rack[i]];
+      [tiles[i], tiles[j]] = [tiles[j], tiles[i]];
     }
+
+    state.rackSlots = Array(RACK_SIZE).fill(null);
+    for (let i = 0; i < tiles.length; i += 1) {
+      state.rackSlots[i] = tiles[i];
+    }
+
     state.selected = null;
-    renderRack();
-    updateControls();
+    renderAll();
   }
 
   function submitPlayWord() {
@@ -736,7 +833,8 @@
     source,
     coords = null,
     locked = false,
-    designatedLetter = null
+    designatedLetter = null,
+    slotIndex = null
   ) {
     const canInteract = !locked && isMyTurn();
     const isBlank = Boolean(tile.isBlank || tile.letter === ' ');
@@ -750,10 +848,15 @@
     el.tabIndex = canInteract ? 0 : -1;
     el.dataset.tileId = tile.id;
     el.dataset.source = source;
+    if (typeof slotIndex === 'number') {
+      el.dataset.slotIndex = String(slotIndex);
+    }
     el.setAttribute('role', locked ? 'img' : 'button');
     el.setAttribute(
       'aria-label',
-      `${formatTileLabel(tile, designatedLetter)}, ${isBlank ? 0 : tile.points} points${locked ? ', locked on board' : ''}`
+      `${formatTileLabel(tile, designatedLetter)}, ${isBlank ? 0 : tile.points} points${
+        locked ? ', locked on board' : source === 'board' ? ', tap to return to rack' : ''
+      }`
     );
 
     if (isBlank) {
@@ -774,8 +877,12 @@
       }
     }
 
-    if (canInteract && state.selected && state.selected.tileId === tile.id) {
+    const isSelected = Boolean(canInteract && state.selected && state.selected.tileId === tile.id);
+    if (isSelected) {
       el.classList.add('is-selected');
+    }
+    if (!locked) {
+      el.setAttribute('aria-pressed', String(isSelected));
     }
 
     const letterSpan = document.createElement('span');
@@ -793,8 +900,10 @@
       return el;
     }
 
-    // Click-to-select & return logic
-    el.addEventListener('click', (event) => {
+    // Tap / Click interaction:
+    // - Rack tile: select it, deselect if already selected, or switch selection when tapping another tile
+    // - Staged board tile: immediately return it to the rack
+    const handleTileActivate = (event) => {
       event.stopPropagation();
       if (!isMyTurn()) return;
 
@@ -802,29 +911,27 @@
         if (state.selected && state.selected.tileId === tile.id) {
           state.selected = null;
         } else {
-          state.selected = { source: 'rack', tileId: tile.id };
+          state.selected = {
+            source: 'rack',
+            tileId: tile.id,
+            slotIndex: typeof slotIndex === 'number' ? slotIndex : findRackSlotIndex(tile.id),
+          };
         }
         renderAll();
       } else if (source === 'board' && coords) {
-        if (
-          state.selected &&
-          state.selected.source === 'board' &&
-          state.selected.tileId === tile.id
-        ) {
-          returnBoardTileToRack(coords.row, coords.col);
-        } else {
-          state.selected = {
-            source: 'board',
-            tileId: tile.id,
-            row: coords.row,
-            col: coords.col,
-          };
-          renderAll();
-        }
+        returnBoardTileToRack(coords.row, coords.col);
+      }
+    };
+
+    el.addEventListener('click', handleTileActivate);
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        handleTileActivate(event);
       }
     });
 
-    // Drag events
+    // Desktop Drag-and-Drop events
     el.addEventListener('dragstart', (event) => {
       if (!isMyTurn()) {
         event.preventDefault();
@@ -852,34 +959,12 @@
       clearDragOverHighlights();
     });
 
-    // Allow reordering tiles directly on the rack via drag-and-drop
-    if (source === 'rack') {
-      el.addEventListener('dragover', (event) => {
-        if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'rack') {
-          event.preventDefault();
-        }
-      });
-
-      el.addEventListener('drop', (event) => {
-        if (!isMyTurn() || !state.dragPayload) return;
-        if (state.dragPayload.source === 'rack') {
-          event.preventDefault();
-          event.stopPropagation();
-          reorderRackTile(state.dragPayload.tileId, tile.id);
-        } else if (state.dragPayload.source === 'board') {
-          event.preventDefault();
-          event.stopPropagation();
-          const targetIdx = findRackIndex(tile.id);
-          returnBoardTileToRack(state.dragPayload.row, state.dragPayload.col, targetIdx);
-        }
-      });
-    }
-
     return el;
   }
 
   function clearDragOverHighlights() {
     boardEl.querySelectorAll('.drag-over').forEach((node) => node.classList.remove('drag-over'));
+    rackEl.querySelectorAll('.drag-over').forEach((node) => node.classList.remove('drag-over'));
     rackEl.classList.remove('drag-over');
   }
 
@@ -888,12 +973,18 @@
     const p2 = state.players[1] || { seat: 2, name: 'Player 2', score: 0, connected: false };
 
     const p1Role =
-      state.seat === 1 ? ' (You)' : p1.connected ? ' (Opponent)' : ' (Waiting…)';
+      state.seat === 1 ? ' (You)' : p1.connected ? ' (Opp)' : ' (…)';
     const p2Role =
+      state.seat === 2 ? ' (You)' : p2.connected ? ' (Opp)' : ' (…)';
+    const p1RoleFull =
+      state.seat === 1 ? ' (You)' : p1.connected ? ' (Opponent)' : ' (Waiting…)';
+    const p2RoleFull =
       state.seat === 2 ? ' (You)' : p2.connected ? ' (Opponent)' : ' (Waiting…)';
 
-    player1NameEl.textContent = `Player 1${p1Role}`;
-    player2NameEl.textContent = `Player 2${p2Role}`;
+    player1NameEl.innerHTML =
+      `<span class="btn-label-extra">Player 1${p1RoleFull}</span><span class="mobile-only-label">P1${p1Role}</span>`;
+    player2NameEl.innerHTML =
+      `<span class="btn-label-extra">Player 2${p2RoleFull}</span><span class="mobile-only-label">P2${p2Role}</span>`;
     player1ScoreEl.textContent = String(p1.score || 0);
     player2ScoreEl.textContent = String(p2.score || 0);
 
@@ -910,7 +1001,10 @@
     player1TurnBadgeEl.textContent = 'Turn';
     player2TurnBadgeEl.textContent = 'Turn';
 
-    bagCountEl.textContent = `Bag: ${state.bagCount} tile${state.bagCount === 1 ? '' : 's'} left`;
+    const bagLabel = `Bag: ${state.bagCount} tile${state.bagCount === 1 ? '' : 's'} left`;
+    bagCountEl.setAttribute('aria-label', bagLabel);
+    bagCountEl.innerHTML =
+      `<span class="bag-label-extra">Bag: </span>${state.bagCount}<span class="bag-label-extra"> tile${state.bagCount === 1 ? '' : 's'} left</span>`;
   }
 
   function renderBoard() {
@@ -979,17 +1073,15 @@
             cell.appendChild(label);
           }
 
-          // Click empty square to place selected tile
+          // Tap / Click empty square to place selected tile
           cell.addEventListener('click', () => {
             if (!isMyTurn() || !state.selected) return;
             if (state.selected.source === 'rack') {
               placeTileFromRack(state.selected.tileId, r, c);
-            } else if (state.selected.source === 'board') {
-              moveTileOnBoard(state.selected.row, state.selected.col, r, c);
             }
           });
 
-          // Drop target for dragging onto empty board square
+          // Desktop drop target for dragging onto empty board square
           cell.addEventListener('dragover', (event) => {
             if (!isMyTurn() || !state.dragPayload) return;
             event.preventDefault();
@@ -1041,8 +1133,13 @@
   function renderRack() {
     rackEl.innerHTML = '';
     const myTurn = isMyTurn();
+    const rackTiles = getRackTiles();
+    const hasRackSelection = Boolean(
+      myTurn && state.selected && state.selected.source === 'rack'
+    );
 
     rackWrapperEl.classList.toggle('is-disabled', !myTurn);
+    rackWrapperEl.classList.toggle('has-selection', hasRackSelection);
     rackEl.setAttribute('aria-disabled', String(!myTurn));
 
     if (!state.started) {
@@ -1056,29 +1153,113 @@
       return;
     }
 
-    if (state.rack.length === 0) {
+    if (rackTiles.length === 0) {
       const emptyMsg = document.createElement('span');
       emptyMsg.className = 'rack-empty-message';
       emptyMsg.textContent =
         state.stagedTiles.length > 0
-          ? 'All tiles placed — click Play Word or Recall All'
+          ? 'All tiles placed — tap Play or Recall'
           : 'No tiles remaining in rack';
       rackEl.appendChild(emptyMsg);
       return;
     }
 
     const fragment = document.createDocumentFragment();
-    for (const tile of state.rack) {
-      fragment.appendChild(createTileElement(tile, 'rack', null, false));
+    for (let slotIndex = 0; slotIndex < RACK_SIZE; slotIndex += 1) {
+      const tile = state.rackSlots[slotIndex];
+      const slotEl = document.createElement('div');
+      slotEl.className = 'rack-slot';
+      slotEl.dataset.slotIndex = String(slotIndex);
+      slotEl.setAttribute('role', 'listitem');
+
+      if (tile) {
+        slotEl.appendChild(createTileElement(tile, 'rack', null, false, null, slotIndex));
+
+        // When another rack tile is selected, provide an explicit slot swap target on the wooden ledge
+        if (hasRackSelection && state.selected.tileId !== tile.id) {
+          const swapBtn = document.createElement('button');
+          swapBtn.type = 'button';
+          swapBtn.className = 'rack-slot-swap';
+          swapBtn.textContent = '⇄';
+          swapBtn.title = `Swap selected tile into slot ${slotIndex + 1}`;
+          swapBtn.setAttribute(
+            'aria-label',
+            `Swap selected tile into slot ${slotIndex + 1}`
+          );
+          swapBtn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (isMyTurn() && state.selected && state.selected.source === 'rack') {
+              moveRackTileToSlot(state.selected.tileId, slotIndex);
+            }
+          });
+          slotEl.appendChild(swapBtn);
+        }
+      } else {
+        slotEl.classList.add('is-empty');
+        if (hasRackSelection) {
+          slotEl.classList.add('can-accept');
+          slotEl.tabIndex = 0;
+          slotEl.setAttribute('role', 'button');
+          slotEl.setAttribute('aria-label', `Move selected tile to rack slot ${slotIndex + 1}`);
+        } else {
+          slotEl.setAttribute('aria-label', `Empty rack slot ${slotIndex + 1}`);
+        }
+
+        const handleEmptySlotActivate = (event) => {
+          event.stopPropagation();
+          if (isMyTurn() && state.selected && state.selected.source === 'rack') {
+            moveRackTileToSlot(state.selected.tileId, slotIndex);
+          }
+        };
+
+        slotEl.addEventListener('click', handleEmptySlotActivate);
+        slotEl.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            handleEmptySlotActivate(event);
+          }
+        });
+      }
+
+      // Desktop drag-and-drop onto any rack slot (reorders rack tiles or returns board tiles to slot)
+      slotEl.addEventListener('dragover', (event) => {
+        if (isMyTurn() && state.dragPayload) {
+          event.preventDefault();
+          slotEl.classList.add('drag-over');
+        }
+      });
+
+      slotEl.addEventListener('dragleave', (event) => {
+        if (!slotEl.contains(event.relatedTarget)) {
+          slotEl.classList.remove('drag-over');
+        }
+      });
+
+      slotEl.addEventListener('drop', (event) => {
+        slotEl.classList.remove('drag-over');
+        if (!isMyTurn() || !state.dragPayload) return;
+        event.preventDefault();
+        event.stopPropagation();
+
+        if (state.dragPayload.source === 'rack') {
+          reorderRackTile(state.dragPayload.tileId, slotIndex);
+        } else if (state.dragPayload.source === 'board') {
+          returnBoardTileToRack(state.dragPayload.row, state.dragPayload.col, slotIndex);
+        }
+      });
+
+      fragment.appendChild(slotEl);
     }
+
     rackEl.appendChild(fragment);
   }
 
   function updateControls() {
     const myTurn = isMyTurn();
     const placedCount = state.stagedTiles.length;
+    const rackCount = getRackTiles().length;
 
-    shuffleBtn.disabled = !myTurn || state.rack.length < 2;
+    shuffleBtn.disabled = !myTurn || rackCount < 2;
     undoBtn.disabled = !myTurn || placedCount === 0;
     recallBtn.disabled = !myTurn || placedCount === 0;
     passBtn.disabled = !myTurn;
@@ -1107,18 +1288,16 @@
       const activeName = activePlayer ? activePlayer.name : 'Opponent';
       interactionHintEl.textContent = `${activeName} is taking their turn — your rack unlocks next`;
     } else if (state.selected && state.selected.source === 'rack') {
-      const tile = state.rack.find((t) => t.id === state.selected.tileId);
+      const slotIdx = findRackSlotIndex(state.selected.tileId);
+      const tile = slotIdx !== -1 ? state.rackSlots[slotIdx] : null;
       interactionHintEl.textContent = tile
-        ? `Selected ${formatTileLabel(tile)} — click any open square on the board to place it`
-        : 'Click any open square to place your tile';
-    } else if (state.selected && state.selected.source === 'board') {
-      interactionHintEl.textContent =
-        'Click an open square to move this tile, or click it again to return to rack';
+        ? `Selected ${formatTileLabel(tile)} — tap a board square to place or slot to move`
+        : 'Tap any open square to place your tile';
     } else if (placedCount > 0) {
-      interactionHintEl.textContent = `${placedCount} tile${placedCount === 1 ? '' : 's'} placed — click Play Word to submit`;
+      interactionHintEl.textContent = `${placedCount} tile${placedCount === 1 ? '' : 's'} placed — tap placed tiles to return, or Play`;
     } else {
       interactionHintEl.textContent =
-        'Your turn: drag or click tiles onto the board, then click Play Word';
+        'Your turn: tap or drag tiles onto the board, then tap Play';
     }
   }
 
@@ -1129,7 +1308,7 @@
     updateControls();
   }
 
-  // --- Rack Drop & Click-to-Return Handlers ---
+  // --- Rack Drop Fallback Handlers ---
   rackEl.addEventListener('dragover', (event) => {
     if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'board') {
       event.preventDefault();
@@ -1148,12 +1327,6 @@
     if (isMyTurn() && state.dragPayload && state.dragPayload.source === 'board') {
       event.preventDefault();
       returnBoardTileToRack(state.dragPayload.row, state.dragPayload.col);
-    }
-  });
-
-  rackEl.addEventListener('click', () => {
-    if (isMyTurn() && state.selected && state.selected.source === 'board') {
-      returnBoardTileToRack(state.selected.row, state.selected.col);
     }
   });
 
@@ -1192,10 +1365,10 @@
       document.execCommand('copy');
       document.body.removeChild(temp);
     }
-    const original = copyRoomBtn.textContent;
+    const originalHtml = copyRoomBtn.innerHTML;
     copyRoomBtn.textContent = 'Copied!';
     setTimeout(() => {
-      copyRoomBtn.textContent = original;
+      copyRoomBtn.innerHTML = originalHtml;
     }, 1500);
   });
 
@@ -1221,6 +1394,15 @@
       }
     }
   });
+
+  // Register PWA Service Worker for instant standalone launches
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch((err) => {
+        console.warn('Service worker registration failed:', err);
+      });
+    });
+  }
 
   // Initialize UI & WebSocket
   initBlankLetterGrid();

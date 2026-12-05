@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Scrapple app icon">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3c3029" />
+      <stop offset="55%" stop-color="#2c221e" />
+      <stop offset="100%" stop-color="#1e1714" />
+    </linearGradient>
+    <linearGradient id="tileGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fcf5e3" />
+      <stop offset="100%" stop-color="#ebd5ac" />
+    </linearGradient>
+    <filter id="tileShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#0f0905" flood-opacity="0.45" />
+    </filter>
+  </defs>
+
+  <!-- Walnut board backdrop -->
+  <rect width="512" height="512" rx="108" fill="url(#bgGrad)" />
+  <rect x="20" y="20" width="472" height="472" rx="92" fill="none" stroke="#5a483c" stroke-opacity="0.4" stroke-width="4" />
+
+  <!-- Maple Scrabble Tile -->
+  <g filter="url(#tileShadow)">
+    <!-- 3D bottom lip -->
+    <rect x="92" y="100" width="328" height="328" rx="44" fill="#b18f5b" />
+    <!-- Top maple face -->
+    <rect x="92" y="84" width="328" height="328" rx="44" fill="url(#tileGrad)" stroke="#c5a676" stroke-width="6" />
+    <!-- Top highlight -->
+    <rect x="108" y="96" width="296" height="10" rx="5" fill="#ffffff" fill-opacity="0.55" />
+  </g>
+
+  <!-- Letter S -->
+  <text
+    x="246"
+    y="314"
+    text-anchor="middle"
+    font-family="Georgia, 'Times New Roman', serif"
+    font-size="228"
+    font-weight="700"
+    fill="#241a10"
+  >S</text>
+
+  <!-- Point value 1 -->
+  <text
+    x="372"
+    y="376"
+    text-anchor="end"
+    font-family="system-ui, -apple-system, 'Segoe UI', sans-serif"
+    font-size="72"
+    font-weight="700"
+    fill="#241a10"
+    fill-opacity="0.85"
+  >1</text>
+</svg>

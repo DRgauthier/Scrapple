@@ -136,7 +136,17 @@ for (const [type, coords] of Object.entries(BONUS_COORDS)) {
 }
 
 const app = express();
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(
+  express.static(path.join(__dirname, 'public'), {
+    setHeaders(res, filePath) {
+      if (filePath.endsWith(`${path.sep}sw.js`)) {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (filePath.endsWith(`${path.sep}manifest.json`)) {
+        res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      }
+    },
+  })
+);
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
